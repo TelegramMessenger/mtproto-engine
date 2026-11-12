@@ -31,8 +31,33 @@ fn header() -> MessageHeader {
 
 fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {
     let start = source.find(signature).unwrap_or_else(|| panic!("{signature} not found"));
-    let end = source[start..].find("\n}\n").map(|end| start + end + 2).expect("function end");
-    &source[start..end]
+    let mut offset = start;
+    for line in source[start..].split_inclusive('\n') {
+        if line.trim_end_matches(['\r', '\n']) == "}" {
+            return &source[start..offset + 1];
+        }
+        offset += line.len();
+    }
+    panic!("function end");
+}
+
+#[test]
+fn function_body_accepts_lf_crlf_and_a_final_brace_at_eof() {
+    for newline in ["\n", "\r\n"] {
+        let expected = format!("pub fn probe() {{{newline}    if true {{{newline}    }}{newline}}}");
+        for tail in ["", newline] {
+            let source = format!("// preceding source{newline}{expected}{tail}");
+            assert_eq!(function_body(&source, "pub fn probe("), expected);
+        }
+        let source = format!("{expected}{newline}{newline}pub fn following() {{}}{newline}");
+        assert_eq!(function_body(&source, "pub fn probe("), expected);
+    }
+}
+
+#[test]
+#[should_panic(expected = "function end")]
+fn function_body_rejects_a_missing_top_level_closing_brace() {
+    function_body("pub fn probe() {\n    if true {\n    }\n", "pub fn probe(");
 }
 
 fn server_packet(auth_key: &AuthKey, plaintext: &[u8]) -> Vec<u8> {
