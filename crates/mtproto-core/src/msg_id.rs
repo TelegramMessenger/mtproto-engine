@@ -15,6 +15,7 @@ impl MsgIdGenerator {
     pub fn next(&mut self, server_unix_time: f64) -> i64 {
         let candidate = msg_id_for_time(server_unix_time);
         let id = if candidate <= self.last { self.last.saturating_add(4) & !3 } else { candidate };
+        let id = if id as u64 & 0xffff_ffff == 0 { id.saturating_add(4) } else { id };
         self.last = id;
         id
     }
@@ -31,7 +32,7 @@ pub const MAX_MSG_ID_SECONDS: f64 = (i32::MAX - 1) as f64;
 pub fn msg_id_for_time(unix_time: f64) -> i64 {
     let clamped = unix_time.clamp(0.0, MAX_MSG_ID_SECONDS);
     let seconds = clamped.floor();
-    let fraction = ((clamped - seconds) * 4_294_967_296.0) as u64 & 0xffff_fffc;
+    let fraction = (((clamped - seconds) * 4_294_967_296.0) as u64 & 0xffff_fffc).max(4);
     ((seconds as i64) << 32) | fraction as i64
 }
 
@@ -111,6 +112,26 @@ mod tests {
     }
 
     #[test]
+    fn integer_seconds_have_a_nonempty_fractional_word() {
+        for time in [0.0, 1.0, 1_700_000_000.0, MAX_MSG_ID_SECONDS] {
+            let id = msg_id_for_time(time);
+            assert_eq!(id as u64 & 0xffff_ffff, 4);
+            assert_eq!(id % 4, 0);
+            assert_eq!(id >> 32, time as i64);
+            assert_eq!(MsgIdGenerator::new().next(time), id);
+        }
+    }
+
+    #[test]
+    fn monotonic_increment_skips_an_empty_fractional_word() {
+        let next_second = 1_700_000_001i64 << 32;
+        let mut generator = MsgIdGenerator::new();
+        generator.reset_floor(next_second - 4);
+        assert_eq!(generator.next(1_700_000_000.0), next_second + 4);
+        assert_eq!(generator.next(1_600_000_000.0), next_second + 8);
+    }
+
+    #[test]
     fn server_time_window() {
         let now = 1_700_000_000.0;
         assert_eq!(check_server_msg_id_time(msg_id_for_time(now) | 1, now), MsgIdTimeCheck::Ok);
@@ -150,6 +171,7 @@ mod tests {
                 let id = generator.next(time);
                 prop_assert!(id > previous);
                 prop_assert_eq!(id % 4, 0);
+                prop_assert_ne!(id as u64 & 0xffff_ffff, 0);
                 previous = id;
             }
         }
