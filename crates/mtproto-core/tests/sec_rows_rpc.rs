@@ -242,7 +242,7 @@ fn updates_from_a_cdn_are_dropped_in_every_wrapping() {
         ]);
         let events = h.events();
         let updates = events.iter().filter(|event| matches!(event, RpcEvent::Update { .. })).count();
-        let resets = events.iter().filter(|event| matches!(event, RpcEvent::UpdatesReset)).count();
+        let resets = events.iter().filter(|event| matches!(event, RpcEvent::UpdatesReset { .. })).count();
         let completed = events.iter().any(|event| matches!(event, RpcEvent::Completed { id: RequestId(1), .. }));
         assert!(completed, "{role:?}: the answer in the same packet still completes: {events:?}");
         if role == SessionRole::Cdn {

@@ -161,6 +161,11 @@ typedef enum {
     MTEventKindInitHashStored = 10,
     MTEventKindInitHashCleared = 11,
     MTEventKindVerificationRequired = 12,
+    /* Updates may have been lost: fetch the difference. flags MTUpdatesResetPending for a session change (the
+       server's new_session_created, or a new client session): the payload then lists, as little-endian uint64
+       request ids, every request still held, each of which the new session will answer (the new session accepted
+       it, it is sent again, or it has not gone out yet); a request whose answer was received is not held. Without
+       the flag (updatesTooLong, lost updates) it names nothing. */
     MTEventKindUpdatesReset = 13,
     MTEventKindUpdate = 14,
     MTEventKindTimeDifferenceUpdated = 15,
@@ -215,6 +220,10 @@ enum {
 
 enum {
     MTReleasedMayHaveRun = 1 << 0,
+};
+
+enum {
+    MTUpdatesResetPending = 1 << 0,
 };
 
 /* MTEventKindCompleted's flags: MTCompletedSentAgain when the request went out under more than one

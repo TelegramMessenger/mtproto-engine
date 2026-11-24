@@ -33,6 +33,10 @@ pub const COMPLETED_SENT_AGAIN: u32 = 1 << 0;
 /// none).
 pub const COMPLETED_CHAINED: u32 = 1 << 1;
 
+/// `MTEvent.flags` of `MTEventKindUpdatesReset`: a session change; the payload lists, as little-endian `u64`
+/// request ids, every request still held, each of which the new session will answer.
+pub const UPDATES_RESET_PENDING: u32 = 1 << 0;
+
 /// `MTEvent.flags` of `MTEventKindAuthKeyCreated`: exactly one is set.
 pub const AUTH_KEY_CREATED_TEMPORARY: u32 = 1 << 0;
 pub const AUTH_KEY_CREATED_PERMANENT: u32 = 1 << 1;
@@ -485,7 +489,20 @@ impl Bridge {
                     }
                 }
             }
-            RpcEvent::UpdatesReset => self.emit(session, blank(13), None),
+            RpcEvent::UpdatesReset { pending } => {
+                let mut event = blank(13);
+                match pending {
+                    Some(ids) => {
+                        event.flags = UPDATES_RESET_PENDING;
+                        let mut payload = Vec::with_capacity(ids.len() * 8);
+                        for id in ids {
+                            payload.extend_from_slice(&id.0.to_le_bytes());
+                        }
+                        self.emit(session, event, Some(payload));
+                    }
+                    None => self.emit(session, event, None),
+                }
+            }
             RpcEvent::Update { body } => self.emit(session, blank(14), Some(body)),
             RpcEvent::TimeDifferenceUpdated { difference } => {
                 let mut event = blank(15);

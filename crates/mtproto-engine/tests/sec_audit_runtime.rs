@@ -211,7 +211,7 @@ fn injected_frames_never_touch_the_key_clock_or_salts() {
                 EngineEvent::AuthKeyInvalid { .. }
                     | EngineEvent::PermanentKeyInvalid
                     | EngineEvent::AuthKeyRequired
-                    | EngineEvent::Rpc(RpcEvent::UpdatesReset)
+                    | EngineEvent::Rpc(RpcEvent::UpdatesReset { .. })
             ),
             "injected frames changed state: {event:?}"
         );

@@ -139,7 +139,13 @@ pub enum RpcEvent {
         id: RequestId,
         kind: VerificationKind,
     },
-    UpdatesReset,
+    /// Updates may have been lost: the host fetches the difference. For a session change (the server's
+    /// `new_session_created`, or a new client session) `pending` names every request still held: each will be answered
+    /// from the new session (the new session accepted it, it is sent again, or it has not gone out yet); a request whose
+    /// answer was received is no longer held. `None` for `updatesTooLong` and lost updates.
+    UpdatesReset {
+        pending: Option<Vec<RequestId>>,
+    },
     Update {
         body: Vec<u8>,
     },
@@ -834,14 +840,17 @@ impl RpcClient {
                 if self.role == SessionRole::Cdn => {}
             SessionEvent::Update { body, .. } => {
                 if is_updates_too_long(&body) {
-                    self.events.push_back(RpcEvent::UpdatesReset);
+                    self.events.push_back(RpcEvent::UpdatesReset { pending: None });
                 }
                 self.events.push_back(RpcEvent::Update { body });
             }
-            SessionEvent::ServerSessionReset { .. }
-            | SessionEvent::LocalSessionReset { .. }
-            | SessionEvent::UpdatesLost => {
-                self.events.push_back(RpcEvent::UpdatesReset);
+            SessionEvent::ServerSessionReset { .. } | SessionEvent::LocalSessionReset { .. } => {
+                let mut pending: Vec<RequestId> = self.requests.keys().copied().collect();
+                pending.sort_unstable();
+                self.events.push_back(RpcEvent::UpdatesReset { pending: Some(pending) });
+            }
+            SessionEvent::UpdatesLost => {
+                self.events.push_back(RpcEvent::UpdatesReset { pending: None });
             }
             SessionEvent::TimeDifferenceUpdated { difference, .. } => {
                 self.events.push_back(RpcEvent::TimeDifferenceUpdated { difference });

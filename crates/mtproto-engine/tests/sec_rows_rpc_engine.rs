@@ -218,7 +218,7 @@ fn a_cdn_session_never_delivers_a_pushed_update() {
     }));
     assert_eq!(server.executions(TAG_UPDATE_PUSH), 2);
     let leaked = collector
-        .count(cdn, |event| matches!(event, EngineEvent::Rpc(RpcEvent::Update { .. } | RpcEvent::UpdatesReset)));
+        .count(cdn, |event| matches!(event, EngineEvent::Rpc(RpcEvent::Update { .. } | RpcEvent::UpdatesReset { .. })));
     engine.shutdown();
     assert_eq!(leaked, 0, "a CDN pushed an update to the host");
 }

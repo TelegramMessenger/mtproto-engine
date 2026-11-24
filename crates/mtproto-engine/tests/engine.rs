@@ -447,7 +447,7 @@ fn updates_and_session_resets_are_delivered() {
     engine.send(session, request(2, TAG_NEW_SESSION));
     assert!(collector.wait(WAIT, |events| completions(events, session) == 2));
     assert!(collector.count(|event| matches!(event, EngineEvent::Rpc(RpcEvent::Update { .. }))) >= 1);
-    assert!(collector.count(|event| matches!(event, EngineEvent::Rpc(RpcEvent::UpdatesReset))) >= 1);
+    assert!(collector.count(|event| matches!(event, EngineEvent::Rpc(RpcEvent::UpdatesReset { .. }))) >= 1);
     engine.shutdown();
 }
 

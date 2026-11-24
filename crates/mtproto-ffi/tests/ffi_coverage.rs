@@ -138,6 +138,7 @@ const AUTHORIZATION_REQUIRED: u32 = 6;
 const AUTH_TOKEN_REQUIRED: u32 = 8;
 const INIT_HASH_STORED: u32 = 10;
 const UPDATES_RESET: u32 = 13;
+const UPDATES_RESET_PENDING: u32 = 1;
 const UPDATE: u32 = 14;
 const TIME_DIFFERENCE: u32 = 15;
 const SALTS_UPDATED: u32 = 16;
@@ -404,7 +405,12 @@ fn rpc_events_cross_the_c_abi_with_their_fields() {
 
     let fresh = rig.send(session, TAG_NEW_SESSION, &[], 0);
     assert!(rig.completed(fresh, 10));
-    assert!(rig.sink.find(5, |event| event.kind == UPDATES_RESET).is_some(), "a new server session resets updates");
+    let reset = rig.sink.find(5, |event| event.kind == UPDATES_RESET).expect("a new server session resets updates");
+    assert_eq!(reset.flags & UPDATES_RESET_PENDING, UPDATES_RESET_PENDING, "a session change names the pending requests");
+    let pending: Vec<u64> =
+        reset.payload.chunks_exact(8).map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap())).collect();
+    assert_eq!(reset.payload.len(), pending.len() * 8);
+    assert!(pending.contains(&fresh), "the request the notice came with is answered from the new session: {pending:?}");
 
     let unauthorized = rig.send(session, TAG_UNAUTHORIZED, &[], 0);
     let required = rig.sink.find(10, |event| event.kind == AUTHORIZATION_REQUIRED).expect("authorization");

@@ -1702,7 +1702,7 @@ impl<'a> Runner<'a> {
                     }
                 }
                 EngineEvent::Closed => self.note_all_open(s, "session closed", at),
-                EngineEvent::Rpc(RpcEvent::UpdatesReset) => self.note_all_open(s, "session reset", at),
+                EngineEvent::Rpc(RpcEvent::UpdatesReset { .. }) => self.note_all_open(s, "session reset", at),
                 EngineEvent::Rpc(RpcEvent::TemporaryKeyBound) => self.note_all_open(s, "temporary key bound", at),
                 EngineEvent::AuthKeyCreated { expires_at: Some(_), .. } => {
                     self.note_all_open(s, "temporary key made", at)
@@ -2840,7 +2840,7 @@ fn drain_reset_executions(transport: TransportPreference) -> (u32, bool) {
                 EngineEvent::Rpc(RpcEvent::Completed { id, .. }) => {
                     completed.insert(id.0);
                 }
-                EngineEvent::Rpc(RpcEvent::UpdatesReset) => *reset = true,
+                EngineEvent::Rpc(RpcEvent::UpdatesReset { .. }) => *reset = true,
                 _ => {}
             }
         }
