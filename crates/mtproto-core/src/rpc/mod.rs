@@ -803,8 +803,11 @@ impl RpcClient {
                 self.session.finish_bind(id, false, now);
                 self.events.push_back(RpcEvent::TemporaryKeyBindFailed { code, message });
             }
-            SessionEvent::Result { id, body, response_msg_id, req_msg_id, chained_to, .. } => {
+            SessionEvent::Result { id, body, response_msg_id, req_msg_id, chained_to, invalidated, .. } => {
                 let id = RequestId::from(id);
+                if invalidated {
+                    self.unlist_from_session_reset(id);
+                }
                 if let Some(state) = self.finish(id) {
                     if state.init_generation == Some(self.init_generation)
                         && let Some(environment) = &self.environment
@@ -1042,6 +1045,18 @@ impl RpcClient {
         }
         self.leave_session(id);
         self.events.push_back(RpcEvent::VerificationRequired { id, kind });
+    }
+
+    /// An answer to a send the `new_session_created` earlier in this packet invalidated: it may have been computed before
+    /// the old session was lost, so the reset that packet emitted (still in `events`: the host drains them after the
+    /// packet) no longer lists the request as one the new session answers.
+    fn unlist_from_session_reset(&mut self, id: RequestId) {
+        for event in self.events.iter_mut().rev() {
+            if let RpcEvent::UpdatesReset { pending: Some(pending) } = event {
+                pending.retain(|other| *other != id);
+                return;
+            }
+        }
     }
 
     fn pump_session_events(&mut self, now: Now) {

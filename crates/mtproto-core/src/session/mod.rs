@@ -164,7 +164,18 @@ impl Default for SessionConfig {
 /// that send's `invokeAfterMsg` named, 0 when it carried none (or the answer names an earlier send).
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionEvent {
-    Result { id: QueryId, body: Vec<u8>, response_msg_id: i64, original_size: usize, req_msg_id: i64, chained_to: i64 },
+    /// `invalidated`: the answer is to a send a `new_session_created` earlier in the same packet invalidated (below its
+    /// first valid message, about to be sent again), which the session still takes (S16); it may have been computed
+    /// before the old session was lost.
+    Result {
+        id: QueryId,
+        body: Vec<u8>,
+        response_msg_id: i64,
+        original_size: usize,
+        req_msg_id: i64,
+        chained_to: i64,
+        invalidated: bool,
+    },
     Error { id: QueryId, code: i32, message: String, response_msg_id: i64 },
     Acknowledged { id: QueryId },
     Update { body: Vec<u8>, msg_id: i64 },
@@ -2546,6 +2557,7 @@ impl Session {
             .get(&id)
             .filter(|query| query.msg_id == req_msg_id)
             .map_or(0, |query| query.invoke_after_msg_id);
+        let invalidated = context.deferred_resends.iter().any(|(query, sent)| *query == id && *sent == req_msg_id);
         let event = match tlm::parse_rpc_result_limited(result, context.budget.min(tlm::MAX_UNPACKED_SIZE)) {
             Ok(RpcResultBody::Error(error)) => {
                 let error = error.normalized();
@@ -2558,6 +2570,7 @@ impl Session {
                 original_size: size,
                 req_msg_id,
                 chained_to,
+                invalidated,
             },
             Ok(RpcResultBody::PackedValue(value)) => {
                 context.budget = context.budget.saturating_sub(value.len());
@@ -2568,6 +2581,7 @@ impl Session {
                     original_size: size,
                     req_msg_id,
                     chained_to,
+                    invalidated,
                 }
             }
             Ok(RpcResultBody::DropAnswer(_)) => return,

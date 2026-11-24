@@ -695,6 +695,39 @@ fn a_request_below_first_is_reported_for_it_is_resent() {
     assert_eq!(resent.iter().map(|call| call.2).collect::<Vec<_>>(), vec![1], "below the first valid id: sent again");
 }
 
+/// The notice and an answer to a send it invalidated in one packet (the session takes that answer, S16): the answer may
+/// have been computed before the session was lost, so the reset does not list the request.
+#[test]
+fn a_notice_then_an_answer_to_a_send_it_invalidated_unlists_the_request() {
+    let mut h = Harness::new(SessionRole::Main, Some("h1"));
+    h.send(1, RequestFlags::default());
+    let calls = h.flush_calls();
+    assert_eq!(calls.len(), 1);
+    h.reply(vec![
+        Outgoing::Content(new_session_created(calls[0].0 + (1 << 32), 1, 5)),
+        Outgoing::Content(rpc_result(calls[0].0, &[1, 0, 0, 0])),
+    ]);
+    let events = h.events();
+    assert_eq!(reset_pending(&events), vec![Some(vec![])], "{events:?}");
+    assert!(events.iter().any(|event| matches!(event, RpcEvent::Completed { id: RequestId(1), .. })));
+}
+
+/// The notice and an answer to a send the new session accepted, in one packet: the request stays listed.
+#[test]
+fn a_notice_then_an_answer_it_accepts_keeps_the_request_listed() {
+    let mut h = Harness::new(SessionRole::Main, Some("h1"));
+    h.send(1, RequestFlags::default());
+    let calls = h.flush_calls();
+    assert_eq!(calls.len(), 1);
+    h.reply(vec![
+        Outgoing::Content(new_session_created(calls[0].0, 1, 5)),
+        Outgoing::Content(rpc_result(calls[0].0, &[1, 0, 0, 0])),
+    ]);
+    let events = h.events();
+    assert_eq!(reset_pending(&events), vec![Some(vec![RequestId(1)])], "{events:?}");
+    assert!(events.iter().any(|event| matches!(event, RpcEvent::Completed { id: RequestId(1), .. })));
+}
+
 #[test]
 fn a_local_reset_reports_every_pending_request() {
     let mut h = Harness::new(SessionRole::Main, Some("h1"));
