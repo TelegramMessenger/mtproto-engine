@@ -2951,9 +2951,11 @@ impl Session {
     /// alone ahead of it, so the pong shows the path works within a round trip instead of after the
     /// transfer, and the grace cannot hide a blackholed connection.
     fn large_query_waiting(&self) -> bool {
+        // Only what may go now: a large query the lead gate holds must not probe ahead of the lead.
         self.to_retransmit
             .iter()
             .chain(self.pending.iter())
+            .filter(|id| !self.lead_gate_closed() || !self.is_gated(**id))
             .take(self.config.max_container_queries.max(1))
             .any(|id| self.queries.get(id).is_some_and(|query| query.body.len() >= TRANSMIT_GRACE_MIN_SIZE))
     }

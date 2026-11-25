@@ -277,6 +277,19 @@ fn a_lead_taken_back_stays_marked() {
 }
 
 #[test]
+fn a_held_large_query_sends_no_probe_ahead_of_the_lead() {
+    // A large query first in the queue makes a fresh connection probe with a ping before sending it; held by the
+    // gate, it must not hold the lead back a round trip.
+    let mut g = Gate::new(true, valid_salts());
+    let mut large = body(1);
+    large.resize(TRANSMIT_GRACE_MIN_SIZE + 64, 0);
+    g.session.send(QueryId(1), large, QueryOptions::default(), g.now);
+    g.send_lead(2);
+    let packet = g.flush().expect("a packet");
+    assert_eq!(packet.messages.iter().filter_map(|message| tag_of(&message.body)).collect::<Vec<_>>(), vec![2]);
+}
+
+#[test]
 fn http_admits_the_same() {
     let mut g = Gate::new(true, valid_salts());
     g.session.set_http(true);
