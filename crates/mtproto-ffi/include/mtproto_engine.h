@@ -138,6 +138,10 @@ enum {
     MTRequestFlagTimeoutTimer = 1 << 5,
     MTRequestFlagWithoutUpdates = 1 << 6,
     MTRequestFlagDelegateRetryDecisions = 1 << 7,
+    /* The launch lead (launch sync time, Part 3): on a session awaiting one (mt_session_await_lead), nothing else
+       goes until its round ends (its answer as the host sees it, or a cancel), 10 s after it first went out, or, with
+       no lead flagged, 5 s after the await. */
+    MTRequestFlagLead = 1 << 8,
 };
 
 typedef struct {
@@ -330,6 +334,8 @@ void mt_session_send(MTEngine *engine, MTSessionHandle session, const MTRequest 
 void mt_session_cancel(MTEngine *engine, MTSessionHandle session, MTRequestId request);
 void mt_session_set_paused(MTEngine *engine, MTSessionHandle session, uint8_t paused);
 void mt_session_set_online(MTEngine *engine, MTSessionHandle session, uint8_t online);
+/* The session awaits a launch lead (MTRequestFlagLead): only it and a temporary key's bind go until its round ends. */
+void mt_session_await_lead(MTEngine *engine, MTSessionHandle session);
 void mt_session_set_auth_key(MTEngine *engine, MTSessionHandle session, MTBytes key, const MTSaltEntry *salts, size_t salt_count, uint8_t has_init_hash, MTString init_hash);
 void mt_session_set_addresses(MTEngine *engine, MTSessionHandle session, const MTAddress *addresses, size_t count);
 void mt_session_set_obfuscation_dc_id(MTEngine *engine, MTSessionHandle session, int16_t dc_id);

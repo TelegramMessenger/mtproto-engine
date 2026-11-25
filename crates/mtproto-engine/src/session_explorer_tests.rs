@@ -41,6 +41,7 @@ use super::*;
 use crate::types::{KeyGeneration, PfsSetup, TransportPreference};
 use mtproto_core::auth_key::AuthKey;
 use mtproto_core::rpc::{RequestFlags, RpcEvent, RpcRequest};
+use mtproto_core::session::LeadGateState;
 use mtproto_core::test_support::{ServerHandshake, ServerHandshakeBehavior};
 use mtproto_testserver::{
     SERVER_SALT, ServerOptions, TAG_DROP_CONNECTION_ONCE, TAG_FLOOD_ONCE, TAG_FORGED_404_ONCE, TAG_LARGE,
@@ -556,6 +557,8 @@ impl Dns {
 struct Recorder {
     events: Mutex<Vec<(SessionHandle, EngineEvent)>>,
     logs: Mutex<VecDeque<String>>,
+    /// Every session's sends and launch-gate lines, in order, for `check_lead_gates`.
+    gate_lines: Mutex<Vec<String>>,
 }
 
 impl EngineCallbacks for Recorder {
@@ -564,6 +567,9 @@ impl EngineCallbacks for Recorder {
     }
 
     fn on_log(&self, level: LogLevel, message: &str) {
+        if message.contains("] msg #") || message.contains("] launch gate opened: ") {
+            self.gate_lines.lock().unwrap().push(message.to_string());
+        }
         if level <= LogLevel::Info || std::env::var_os("EXPLORER_DEBUG_LOG").is_some() {
             let mut logs = self.logs.lock().unwrap();
             let limit = if std::env::var_os("EXPLORER_DEBUG_LOG").is_some() { 50_000 } else { 400 };
@@ -1009,6 +1015,13 @@ enum Violation {
         at: f64,
         accepted: usize,
     },
+    /// A session awaiting a lead sent another request before the lead's round ended (`opened`: how the gate opened,
+    /// "never" when it did not).
+    LeadInterfered {
+        session: usize,
+        id: u64,
+        opened: String,
+    },
 }
 
 impl Violation {
@@ -1022,6 +1035,7 @@ impl Violation {
             Violation::Panic { .. } => "panic",
             Violation::AfterFinish { .. } => "after-finish",
             Violation::Churn { .. } => "churn",
+            Violation::LeadInterfered { .. } => "lead-interfered",
         }
     }
 
@@ -1078,6 +1092,8 @@ pub(super) struct Outcome {
     moved: usize,
     immediate: Vec<usize>,
     logs: Vec<String>,
+    /// Launch gates checked, and exempt.
+    leads: (usize, usize),
 }
 
 type SpinTrack = (usize, Option<(Instant, f64)>, u64, bool);
@@ -1125,7 +1141,16 @@ struct Runner<'a> {
     logical: Vec<usize>,
     hints: Arc<crate::route_hints::RouteHints>,
     uploads: Arc<Uploads>,
+    /// The runtimes awaiting a launch lead (a main session when the plan's seed is a multiple of 3), and the lead
+    /// each sent: its first request (0 until then).
+    leads: BTreeMap<usize, u64>,
+    /// Lead gates checked, and exempt (opened by the timeout or with no lead).
+    lead_counts: (usize, usize),
 }
+
+/// `Runner::leads`: the next request a lead-awaiting session sends is its lead (one below: the plain request ahead of it
+/// is being sent).
+const LEAD_NEXT: u64 = u64::MAX;
 
 fn material(key: &AuthKey, now: Now) -> AuthKeyMaterial {
     AuthKeyMaterial {
@@ -1209,6 +1234,8 @@ impl<'a> Runner<'a> {
             logical: Vec::new(),
             hints: Arc::new(crate::route_hints::RouteHints::default()),
             uploads: Arc::new(Uploads::default()),
+            leads: BTreeMap::new(),
+            lead_counts: (0, 0),
         };
         let now = runner.now();
         for (index, session_plan) in plan.sessions.iter().enumerate() {
@@ -1238,7 +1265,12 @@ impl<'a> Runner<'a> {
                 setup.pfs = Some(PfsSetup { lifetime, public_keys: public_keys(), ..Default::default() });
             }
             runner.current.push(index);
-            runner.add_runtime(setup, host_key, index, now);
+            let runtime = runner.add_runtime(setup, host_key, index, now);
+            // Derived from the seed, not drawn: every plan keeps its schedule.
+            if session_plan.main && plan.seed % 3 == 0 {
+                runner.sessions[runtime].await_lead(now);
+                runner.leads.insert(runtime, 0);
+            }
         }
         runner
     }
@@ -1403,6 +1435,14 @@ impl<'a> Runner<'a> {
         let registry = self.poll.registry();
         match event {
             Ev::Send { s, tag, timeout_timer, chain, delegate } => {
+                if self.leads.get(&s) == Some(&0) {
+                    // A plain request queued just ahead of the lead, as the app queues its start-up requests ahead of
+                    // its poll: the gate holds it until the lead's round ends (`check_lead_gates`).
+                    self.leads.insert(s, LEAD_NEXT - 1);
+                    let logical = self.logical[s];
+                    self.apply(&Ev::Send { s: logical, tag: Tag::Plain, timeout_timer: false, chain: false, delegate: false });
+                    self.leads.insert(s, LEAD_NEXT);
+                }
                 let id = self.next_request;
                 self.next_request += 1;
                 let body = match tag {
@@ -1431,8 +1471,12 @@ impl<'a> Runner<'a> {
                 } else {
                     None
                 };
+                let lead = self.leads.get(&s) == Some(&LEAD_NEXT);
+                if lead {
+                    self.leads.insert(s, id);
+                }
                 let flags =
-                    RequestFlags { timeout_timer, delegate_retry_decisions: delegate, ..RequestFlags::default() };
+                    RequestFlags { timeout_timer, delegate_retry_decisions: delegate, lead, ..RequestFlags::default() };
                 self.requests.insert(
                     id,
                     Req {
@@ -2058,6 +2102,41 @@ impl<'a> Runner<'a> {
         }
     }
 
+    /// The launch gate on real sockets: before its gate opened at the lead's answer or cancel (or at all), a session
+    /// awaiting a lead sent nothing but the lead and binds. A gate opened by `LEAD_TIMEOUT` or with no lead marked is
+    /// exempt (counted apart).
+    fn check_lead_gates(&mut self) {
+        let lines = self.recorder.gate_lines.lock().unwrap().clone();
+        for (&runtime, &lead) in &self.leads {
+            if lead == 0 || lead >= LEAD_NEXT - 1 {
+                continue;
+            }
+            let prefix = format!("[MTProtoEngine#{} ", runtime + 1);
+            let mut sent = Vec::new();
+            let mut opened = None;
+            for line in lines.iter().filter(|line| line.starts_with(&prefix)) {
+                if let Some((_, how)) = line.split_once("launch gate opened: ") {
+                    opened = Some(how.split(" after").next().unwrap_or(how).to_string());
+                    break;
+                }
+                if let Some((_, rest)) = line.split_once("] msg #")
+                    && let Some(id) = rest.split(' ').next().and_then(|id| id.parse::<u64>().ok())
+                {
+                    sent.push(id);
+                }
+            }
+            if matches!(opened.as_deref(), Some("timeout") | Some("no lead")) {
+                self.lead_counts.1 += 1;
+                continue;
+            }
+            self.lead_counts.0 += 1;
+            if let Some(&id) = sent.iter().find(|id| **id != lead && **id < mtproto_core::rpc::BIND_QUERY_ID_BASE) {
+                let opened = opened.unwrap_or_else(|| "never".to_string());
+                self.violations.push(Violation::LeadInterfered { session: runtime, id, opened });
+            }
+        }
+    }
+
     fn run(mut self) -> Outcome {
         let real = Instant::now();
         self.start_mono = self.now().mono;
@@ -2230,6 +2309,7 @@ impl<'a> Runner<'a> {
             });
         }
         let now_mono = self.now().mono;
+        self.check_lead_gates();
         for session in &mut self.sessions {
             session.shutdown(self.poll.registry(), now);
         }
@@ -2252,6 +2332,7 @@ impl<'a> Runner<'a> {
             moved,
             immediate: self.immediate,
             logs,
+            leads: self.lead_counts,
         }
     }
 }
@@ -2279,6 +2360,7 @@ fn run_plan(plan: &Plan, stop_on: Option<&'static str>) -> Outcome {
             moved: 0,
             immediate: Vec::new(),
             logs: Vec::new(),
+            leads: (0, 0),
         }
     })
 }
@@ -2420,7 +2502,7 @@ fn describe_plan(plan: &Plan) -> String {
 
 fn describe_outcome(outcome: &Outcome) -> String {
     let mut out = format!(
-        "{} turns ({:?} at once), {:.1} s virtual in {:.1} s real, {} requests ({} completed, {} TEMP_KEY_ROTATED, {} moved)\n",
+        "{} turns ({:?} at once), {:.1} s virtual in {:.1} s real, {} requests ({} completed, {} TEMP_KEY_ROTATED, {} moved), launch gates {} checked {} exempt\n",
         outcome.turns,
         outcome.immediate,
         outcome.virtual_time,
@@ -2428,7 +2510,9 @@ fn describe_outcome(outcome: &Outcome) -> String {
         outcome.requests,
         outcome.completed,
         outcome.rotated,
-        outcome.moved
+        outcome.moved,
+        outcome.leads.0,
+        outcome.leads.1
     );
     for violation in &outcome.violations {
         out.push_str(&format!("  {violation:?}\n"));
@@ -3637,4 +3721,42 @@ fn enable_pfs_during_answered_destroy_runs_the_call_in_flight_once() {
     let outcome = run_plan(&plan, None);
     fixed_report("answered destroy then enable_pfs", &plan, &outcome);
     assert!(!outcome.violations.iter().any(|v| v.kind().starts_with("duplicate")), "the call in flight ran twice");
+}
+
+
+/// The launch gate (Part 3): told to await a lead before its key is installed, the session core made at the install
+/// awaits it.
+#[test]
+fn await_lead_before_the_key_applies_at_install() {
+    let start = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+    let mut rng = OsRandom::new();
+    let setup = SessionSetup::new(2, SessionRole::Main, vec![DcAddress { host: "127.0.0.1".into(), port: 1, secret: None }]);
+    let mut runtime = SessionRuntime::new(SessionHandle(1), setup, Token(16), start, &mut rng);
+    runtime.await_lead(start);
+    assert!(runtime.rpc.is_none(), "no session core before the key");
+    runtime.install_key(material(&AuthKey::new([7u8; 256]), start), start, &mut rng);
+    assert_eq!(runtime.rpc.as_ref().expect("installed").session().lead_gate(), LeadGateState::Closed);
+}
+
+/// A session core retired before the lead's round ended hands its wait to the next; one retired after the gate opened
+/// does not.
+#[test]
+fn a_new_session_core_awaits_only_while_the_gate_is_closed() {
+    let start = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+    let mut rng = OsRandom::new();
+    let setup = keyed_setup(vec![DcAddress { host: "127.0.0.1".into(), port: 1, secret: None }], TransportPreference::Tcp, start);
+    let mut runtime = SessionRuntime::new(SessionHandle(1), setup, Token(16), start, &mut rng);
+    runtime.await_lead(start);
+    let mut lead = plain_request(5);
+    lead.flags.lead = true;
+    runtime.send(lead, start);
+    runtime.retire_rpc(start);
+    runtime.install_key(material(&AuthKey::new([7u8; 256]), start), start, &mut rng);
+    let rpc = runtime.rpc.as_mut().expect("a new core");
+    assert_eq!(rpc.session().lead_gate(), LeadGateState::Closed, "the lead's round goes on in the new core");
+    rpc.session_mut().end_lead_round(mtproto_core::session::QueryId(5), LeadGateOpen::Answered, start);
+    assert_eq!(rpc.session().lead_gate(), LeadGateState::Open(LeadGateOpen::Answered));
+    runtime.retire_rpc(start);
+    runtime.install_key(material(&AuthKey::new([7u8; 256]), start), start, &mut rng);
+    assert_eq!(runtime.rpc.as_ref().expect("a third core").session().lead_gate(), LeadGateState::Unused);
 }

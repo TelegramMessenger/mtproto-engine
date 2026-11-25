@@ -33,6 +33,7 @@ pub enum Command {
     Cancel(SessionHandle, RequestId),
     SetPaused(SessionHandle, bool),
     SetOnline(SessionHandle, bool),
+    AwaitLead(SessionHandle),
     SetAuthKey(SessionHandle, Option<AuthKeyMaterial>),
     SetAddresses(SessionHandle, Vec<DcAddress>),
     SetObfuscationDcId(SessionHandle, i16),
@@ -343,6 +344,11 @@ impl Worker {
                 Command::SetPaused(handle, paused) => {
                     if let Some(session) = self.sessions.get_mut(&handle) {
                         session.set_paused(paused, now, self.poll.registry());
+                    }
+                }
+                Command::AwaitLead(handle) => {
+                    if let Some(session) = self.sessions.get_mut(&handle) {
+                        session.await_lead(now);
                     }
                 }
                 Command::SetOnline(handle, online) => {

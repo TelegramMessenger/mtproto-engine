@@ -173,6 +173,12 @@ impl Engine {
         self.post(handle, Command::SetPaused(handle, paused));
     }
 
+    /// The launch gate (launch sync time, Part 3): only the bind and requests flagged `lead` go until the leads'
+    /// rounds end, `LEAD_TIMEOUT` after one first went out, or `LEAD_WAIT` from now with none flagged.
+    pub fn await_lead(&self, handle: SessionHandle) {
+        self.post(handle, Command::AwaitLead(handle));
+    }
+
     pub fn set_online(&self, handle: SessionHandle, online: bool) {
         self.post(handle, Command::SetOnline(handle, online));
     }

@@ -682,7 +682,7 @@ unsafe fn request(value: &MTRequest) -> RpcRequest {
             timeout_timer: flags & 32 != 0,
             without_updates: flags & 64 != 0,
             delegate_retry_decisions: flags & 128 != 0,
-            lead: false,
+            lead: flags & 256 != 0,
             expected_response_size: value.expected_response_size,
         },
         invoke_after: (value.invoke_after != 0).then_some(RequestId(value.invoke_after)),
@@ -991,6 +991,14 @@ pub unsafe extern "C" fn mt_session_cancel(pointer: *mut MTEngine, session: u64,
 pub unsafe extern "C" fn mt_session_set_paused(pointer: *mut MTEngine, session: u64, paused: u8) {
     if let Some(engine) = unsafe { engine(pointer) } {
         engine.set_paused(SessionHandle(session), paused != 0);
+    }
+}
+
+/// The launch gate (launch sync time, Part 3): the session awaits a lead (a request flagged `MTRequestFlagLead`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mt_session_await_lead(pointer: *mut MTEngine, session: u64) {
+    if let Some(engine) = unsafe { engine(pointer) } {
+        engine.await_lead(SessionHandle(session));
     }
 }
 

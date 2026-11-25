@@ -11,7 +11,7 @@ use mtproto_core::rpc::{
     ApiEnvironment, PendingRequest, RequestId, RpcClient, RpcEvent, RpcRequest, SessionRole, Verification,
 };
 use mtproto_core::session::{
-    LeadGateOpen, Now, QueryTrace, SEND_QUEUE_STUCK_AFTER, ServerSalt, Session, SessionConfig, SessionError,
+    LeadGateOpen, LeadGateState, Now, QueryTrace, SEND_QUEUE_STUCK_AFTER, ServerSalt, Session, SessionConfig, SessionError,
 };
 use mtproto_core::tl::mtproto::ReqPqMulti;
 use mtproto_core::tl::{TlWrite, Writer, ids};
@@ -176,6 +176,9 @@ pub struct SessionRuntime {
     reported_key_required: bool,
     network_available: bool,
     last_state: Option<(ConnectionState, Option<String>)>,
+    /// The launch gate (launch sync time, Part 3): when the host told the session to await a lead, kept for a session
+    /// core made later (the key's install, a retired core's successor) until a core's gate opened.
+    lead_awaited_at: Option<Now>,
     progress: Option<ProgressTracking>,
     frame_watch: Option<FrameWatch>,
     acknowledged_out: u64,
@@ -260,6 +263,7 @@ impl SessionRuntime {
             reported_key_required: false,
             network_available: true,
             last_state: None,
+            lead_awaited_at: None,
             progress: None,
             frame_watch: None,
             acknowledged_out: 0,
@@ -380,6 +384,9 @@ impl SessionRuntime {
                     rng,
                 );
                 session.set_online(self.setup.online, now);
+                if let Some(at) = self.lead_awaited_at {
+                    session.await_lead(at);
+                }
                 let mut rpc = RpcClient::new(session, self.setup.role, self.setup.environment.clone(), init_hash);
                 if !self.auth_token_ready {
                     rpc.set_auth_token_ready(false, now);
@@ -421,6 +428,9 @@ impl SessionRuntime {
         let Some(mut rpc) = self.rpc.take() else {
             return;
         };
+        if rpc.session().lead_gate() != LeadGateState::Closed {
+            self.lead_awaited_at = None;
+        }
         self.undelivered.extend(rpc.drain_events().into_iter().filter(|event| {
             !matches!(
                 event,
@@ -531,6 +541,24 @@ impl SessionRuntime {
             self.handshake_failures = 0;
             if let Some(http) = &mut self.http {
                 http.forget_backoff();
+            }
+        }
+    }
+
+    /// The session core awaits a launch lead from now (`Session::await_lead`); one made later awaits it too, until a
+    /// core's gate opened. Once only: a gate that opened is not closed again.
+    pub fn await_lead(&mut self, now: Now) {
+        match &mut self.rpc {
+            Some(rpc) => {
+                if rpc.session().lead_gate() == LeadGateState::Unused {
+                    rpc.session_mut().await_lead(now);
+                    self.lead_awaited_at = Some(now);
+                }
+            }
+            None => {
+                if self.lead_awaited_at.is_none() {
+                    self.lead_awaited_at = Some(now);
+                }
             }
         }
     }
