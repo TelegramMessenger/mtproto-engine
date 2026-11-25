@@ -373,41 +373,52 @@ impl SessionRuntime {
                 }
             }
             None => {
-                self.rpc_generation += 1;
-                self.key_rejections = 0;
-                let mut session = Session::new(
-                    self.session_config(),
-                    material.key,
-                    &material.salts,
-                    self.setup.time_difference,
-                    now,
-                    rng,
-                );
-                session.set_online(self.setup.online, now);
-                if let Some(at) = self.lead_awaited_at {
-                    session.await_lead(at);
-                }
-                let mut rpc = RpcClient::new(session, self.setup.role, self.setup.environment.clone(), init_hash);
-                if !self.auth_token_ready {
-                    rpc.set_auth_token_ready(false, now);
-                }
-                if let Some(http) = &mut self.http {
-                    rpc.session_mut().set_http(true);
-                    http.forget_opened();
-                }
-                if self.auto.on_websocket {
-                    rpc.session_mut().set_keepalive_cap(Some(websocket::WEBSOCKET_KEEPALIVE));
-                }
-                if self.connection.as_ref().is_some_and(Connection::is_established) && self.handshake.is_none() {
-                    rpc.connection_opened(now);
-                }
-                for pending in self.queued.drain(..) {
-                    rpc.adopt(pending, now);
-                }
-                self.rpc = Some(rpc);
+                let connected =
+                    self.connection.as_ref().is_some_and(Connection::is_established) && self.handshake.is_none();
+                self.create_rpc(material.key, &material.salts, init_hash, connected, now, rng);
             }
         }
         self.reported_key_required = false;
+    }
+
+    /// A new session core under `key`: `connected` when the link is already up (a key made over it), so the core
+    /// starts with its connection open; the requests queued meanwhile are adopted.
+    fn create_rpc(
+        &mut self,
+        key: mtproto_core::auth_key::AuthKey,
+        salts: &[ServerSalt],
+        init_hash: Option<String>,
+        connected: bool,
+        now: Now,
+        rng: &mut OsRandom,
+    ) {
+        self.rpc_generation += 1;
+        self.key_rejections = 0;
+        let mut session = Session::new(self.session_config(), key, salts, self.setup.time_difference, now, rng);
+        session.set_online(self.setup.online, now);
+        if let Some(at) = self.lead_awaited_at {
+            session.await_lead(at);
+        }
+        let mut rpc = RpcClient::new(session, self.setup.role, self.setup.environment.clone(), init_hash);
+        if !self.auth_token_ready {
+            rpc.set_auth_token_ready(false, now);
+        }
+        if let Some(http) = &mut self.http {
+            rpc.session_mut().set_http(true);
+            http.forget_opened();
+        }
+        if self.auto.on_websocket {
+            rpc.session_mut().set_keepalive_cap(Some(websocket::WEBSOCKET_KEEPALIVE));
+        }
+        // Adopted before the connection opens on the core: a launch lead queued meanwhile is marked before the gate
+        // checks LEAD_WAIT, which may have passed while the key was being made.
+        for pending in self.queued.drain(..) {
+            rpc.adopt(pending, now);
+        }
+        if connected {
+            rpc.connection_opened(now);
+        }
+        self.rpc = Some(rpc);
     }
 
     pub fn has_work(&self) -> bool {

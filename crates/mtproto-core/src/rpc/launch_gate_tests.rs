@@ -312,6 +312,25 @@ fn the_first_launch_batch_opens_after_all_four() {
     assert_eq!(h.tags(), vec![9]);
 }
 
+/// A first launch's batch: one lead's server error ends its round (the host decides the retry) while the others keep the
+/// gate closed; its retry is still a lead and goes, rather than waiting for LEAD_TIMEOUT behind its own gate.
+#[test]
+fn a_lead_retried_after_its_round_ended_still_goes_while_the_gate_is_closed() {
+    let mut h = Harness::new();
+    h.send(9, false, None);
+    h.send(1, true, None);
+    h.send(2, true, None);
+    let calls = h.calls();
+    assert_eq!(calls.iter().map(|(_, tag)| *tag).collect::<Vec<_>>(), vec![1, 2]);
+    h.reply(rpc_error(msg_of(&calls, 1), 500, "INTERNAL"));
+    assert!(h.client.drain_events().iter().any(|event| matches!(event, RpcEvent::RetryDecisionRequired { id: RequestId(1), .. })));
+    assert_eq!(h.gate(), LeadGateState::Closed, "lead 2's round goes on");
+    h.client.decide_retry(RequestId(1), true, h.now);
+    h.advance(SERVER_ERROR_RETRY_DELAY + 0.1);
+    assert_eq!(h.tags(), vec![1], "the retried lead goes; the plain request still waits");
+    assert_eq!(h.gate(), LeadGateState::Closed);
+}
+
 /// The answers the server can give a call, as the seeded schedules draw them.
 #[derive(Debug, Clone, Copy)]
 enum Answer {

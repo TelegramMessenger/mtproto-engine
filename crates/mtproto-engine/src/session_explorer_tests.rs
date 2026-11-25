@@ -3760,3 +3760,25 @@ fn a_new_session_core_awaits_only_while_the_gate_is_closed() {
     runtime.install_key(material(&AuthKey::new([7u8; 256]), start), start, &mut rng);
     assert_eq!(runtime.rpc.as_ref().expect("a third core").session().lead_gate(), LeadGateState::Unused);
 }
+
+
+/// A key made over a live connection more than LEAD_WAIT after the await (a PFS temporary key made on connecting: the
+/// second account connecting later, a slow handshake): the core is made connected, and the lead queued meanwhile must
+/// be marked before the gate checks LEAD_WAIT, or it opens "no lead" and the lead goes with everything queued.
+#[test]
+fn a_core_made_on_a_live_connection_after_lead_wait_keeps_the_queued_lead() {
+    let start = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+    let mut rng = OsRandom::new();
+    let setup = SessionSetup::new(2, SessionRole::Main, vec![DcAddress { host: "127.0.0.1".into(), port: 1, secret: None }]);
+    let mut runtime = SessionRuntime::new(SessionHandle(1), setup, Token(16), start, &mut rng);
+    runtime.await_lead(start);
+    runtime.send(plain_request(4), start);
+    let mut lead = plain_request(5);
+    lead.flags.lead = true;
+    runtime.send(lead, start);
+    let later = Now { mono: start.mono + 30.0, unix: start.unix + 30.0 };
+    let key = material(&AuthKey::new([7u8; 256]), later);
+    runtime.create_rpc(key.key, &key.salts, None, true, later, &mut rng);
+    let rpc = runtime.rpc.as_mut().expect("a core");
+    assert_eq!(rpc.session().lead_gate(), LeadGateState::Closed, "the queued lead keeps the gate closed");
+}

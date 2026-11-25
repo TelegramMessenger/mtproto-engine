@@ -230,12 +230,13 @@ pub enum LeadGateState {
 }
 
 /// `since`: when the session was told to await a lead; `leads`: the marked leads whose round has not ended (a lead
-/// taken out of the session and sent again stays marked);
-/// `first_sent`: when a lead first went out.
+/// taken out of the session and sent again stays marked); `admitted`: every lead marked, which may go while the gate is
+/// closed even after its own round ended (a first launch's lead retried on the host's decision while the others keep the
+/// gate closed), as the model's leads do; `first_sent`: when a lead first went out.
 #[derive(Debug, Clone)]
 enum LeadGate {
     Unused,
-    Closed { since: f64, leads: HashSet<QueryId>, first_sent: Option<f64> },
+    Closed { since: f64, leads: HashSet<QueryId>, admitted: HashSet<QueryId>, first_sent: Option<f64> },
     Open(LeadGateOpen),
 }
 
@@ -3288,15 +3289,17 @@ impl Session {
     pub fn await_lead(&mut self, now: Now) {
         self.lead_clock = self.lead_clock.max(now.mono);
         if matches!(self.lead_gate, LeadGate::Unused) {
-            self.lead_gate = LeadGate::Closed { since: now.mono, leads: HashSet::new(), first_sent: None };
+            self.lead_gate =
+                LeadGate::Closed { since: now.mono, leads: HashSet::new(), admitted: HashSet::new(), first_sent: None };
         }
     }
 
     /// `id` is a lead: it goes while the gate is closed, and the gate waits for its round to end. Nothing once the
     /// gate is open or unused.
     pub fn mark_lead(&mut self, id: QueryId) {
-        if let LeadGate::Closed { leads, .. } = &mut self.lead_gate {
+        if let LeadGate::Closed { leads, admitted, .. } = &mut self.lead_gate {
             leads.insert(id);
+            admitted.insert(id);
         }
     }
 
@@ -3324,8 +3327,9 @@ impl Session {
         matches!(self.lead_gate, LeadGate::Closed { .. })
     }
 
+    /// A lead that may go while the gate is closed (its round ended or not).
     fn is_lead(&self, id: QueryId) -> bool {
-        matches!(&self.lead_gate, LeadGate::Closed { leads, .. } if leads.contains(&id))
+        matches!(&self.lead_gate, LeadGate::Closed { admitted, .. } if admitted.contains(&id))
     }
 
     fn open_lead_gate(&mut self, how: LeadGateOpen) {
@@ -3343,7 +3347,7 @@ impl Session {
     fn lead_gate_deadline(&self) -> Option<f64> {
         match &self.lead_gate {
             LeadGate::Closed { first_sent: Some(at), .. } => Some(at + LEAD_TIMEOUT),
-            LeadGate::Closed { since, leads, .. } if leads.is_empty() => Some(since + LEAD_WAIT),
+            LeadGate::Closed { since, admitted, .. } if admitted.is_empty() => Some(since + LEAD_WAIT),
             _ => None,
         }
     }
@@ -3352,7 +3356,7 @@ impl Session {
         self.lead_clock = self.lead_clock.max(now.mono);
         let how = match &self.lead_gate {
             LeadGate::Closed { first_sent: Some(at), .. } if now.mono >= at + LEAD_TIMEOUT => LeadGateOpen::Timeout,
-            LeadGate::Closed { since, leads, .. } if leads.is_empty() && now.mono >= since + LEAD_WAIT => {
+            LeadGate::Closed { since, admitted, .. } if admitted.is_empty() && now.mono >= since + LEAD_WAIT => {
                 LeadGateOpen::NoLead
             }
             _ => return,
@@ -3373,9 +3377,9 @@ impl Session {
     }
 
     fn note_leads_sent(&mut self, sent: &[(QueryId, usize)], now: Now) {
-        if let LeadGate::Closed { leads, first_sent, .. } = &mut self.lead_gate
+        if let LeadGate::Closed { admitted, first_sent, .. } = &mut self.lead_gate
             && first_sent.is_none()
-            && sent.iter().any(|(id, _)| leads.contains(id))
+            && sent.iter().any(|(id, _)| admitted.contains(id))
         {
             *first_sent = Some(now.mono);
         }
@@ -3610,7 +3614,7 @@ impl Session {
             let id = self.pending.remove(position).expect("position is valid");
             self.pending.push_front(id);
         }
-        if let LeadGate::Closed { leads, .. } = &self.lead_gate
+        if let LeadGate::Closed { admitted: leads, .. } = &self.lead_gate
             && self.pending.iter().any(|id| leads.contains(id))
         {
             // The session sends `pending` in order and stops at the first gated query: the leads go to the front,
