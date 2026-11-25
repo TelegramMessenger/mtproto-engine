@@ -821,7 +821,7 @@ fn trace_names_every_msg_id_a_query_went_under_and_its_answer() {
     let trace = Vec::from(h.session.take_trace());
     assert!(matches!(
         trace.as_slice(),
-        [QueryTrace::Sent { id: QueryId(1), msg_id, previous_msg_id, again: false, .. }]
+        [QueryTrace::SaltCorrected { .. }, QueryTrace::Sent { id: QueryId(1), msg_id, previous_msg_id, again: false, .. }]
             if *msg_id == second && *previous_msg_id == first
     ));
 

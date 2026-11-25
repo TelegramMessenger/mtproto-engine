@@ -197,6 +197,45 @@ pub enum SessionEvent {
 pub enum QueryTrace {
     Sent { id: QueryId, msg_id: i64, seq_no: i32, container_id: i64, previous_msg_id: i64, again: bool },
     Answered { id: QueryId, msg_id: i64, response_msg_id: i64, error: Option<(i32, String)> },
+    /// The lead gate opened, `after` seconds after `await_lead`.
+    LeadGateOpened { how: LeadGateOpen, after: f64 },
+    /// `bad_server_salt` (or `bad_msg_notification` 48) for a message of ours: sent again under the new salt.
+    SaltCorrected { bad_msg_id: i64 },
+    /// `bad_msg_notification` 16 or 17: the time difference is reset and the message sent again.
+    TimeCorrected { bad_msg_id: i64, code: i32 },
+}
+
+/// The launch gate (launch sync time, Part 3): with no lead marked this long after `await_lead`, the gate opens.
+pub const LEAD_WAIT: f64 = 5.0;
+/// The gate opens this long after the first lead first went out, whatever became of it (owner: "10 s after it goes
+/// out").
+pub const LEAD_TIMEOUT: f64 = 10.0;
+
+/// What opened the lead gate: the leads' rounds ended (`Answered`, `Cancelled`), `LEAD_TIMEOUT`, or `LEAD_WAIT` with
+/// no lead marked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeadGateOpen {
+    Answered,
+    Cancelled,
+    Timeout,
+    NoLead,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeadGateState {
+    /// Never told to await a lead.
+    Unused,
+    Closed,
+    Open(LeadGateOpen),
+}
+
+/// `since`: when the session was told to await a lead; `leads`: the marked leads whose round has not ended;
+/// `first_sent`: when a lead first went out.
+#[derive(Debug, Clone)]
+enum LeadGate {
+    Unused,
+    Closed { since: f64, leads: HashSet<QueryId>, first_sent: Option<f64> },
+    Open(LeadGateOpen),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -555,6 +594,10 @@ pub struct Session {
     bind: Option<(QueryId, BindRequest)>,
     /// The key is temporary and not bound yet: nothing but the bind query goes out.
     bind_gate: bool,
+    /// The launch gate (`await_lead`): while closed only the bind and the marked leads go.
+    lead_gate: LeadGate,
+    /// The latest monotonic time the session saw, for a gate a cancel opens.
+    lead_clock: f64,
     /// The queries go to another session: see `handover.rs`.
     handover: bool,
 
@@ -665,6 +708,8 @@ impl Session {
             http_receiving_until: 0.0,
             bind: None,
             bind_gate: false,
+            lead_gate: LeadGate::Unused,
+            lead_clock: now.mono,
             handover: false,
             events: VecDeque::new(),
             trace: VecDeque::new(),
@@ -1440,6 +1485,12 @@ impl Session {
 
     pub fn cancel(&mut self, id: QueryId) -> CancelOutcome {
         let was_full = self.in_flight_is_full();
+        if let LeadGate::Closed { leads, .. } = &mut self.lead_gate
+            && leads.remove(&id)
+            && leads.is_empty()
+        {
+            self.open_lead_gate(LeadGateOpen::Cancelled);
+        }
         let Some(query) = self.queries.remove(&id) else {
             return CancelOutcome::NotFound;
         };
@@ -1471,6 +1522,7 @@ impl Session {
     }
 
     pub fn connection_opened(&mut self, now: Now) {
+        self.refresh_lead_gate(now);
         self.sync_wall_clock(now);
         self.connected = true;
         self.received_on_connection = false;
@@ -2292,6 +2344,7 @@ impl Session {
                 if !self.was_sent(bad_msg_id) {
                     return;
                 }
+                self.push_trace(QueryTrace::SaltCorrected { bad_msg_id });
                 let server_time = self.server_time(now);
                 self.salts.set_server_salt(new_server_salt, server_time);
                 self.events.push_back(SessionEvent::SaltsUpdated { salts: self.salts.all() });
@@ -2445,10 +2498,12 @@ impl Session {
         }
         match error_code {
             16 => {
+                self.push_trace(QueryTrace::TimeCorrected { bad_msg_id, code: 16 });
                 self.reset_server_time(msg_id, now);
                 self.message_failed(bad_msg_id, FailureKind::Other, now);
             }
             17 => {
+                self.push_trace(QueryTrace::TimeCorrected { bad_msg_id, code: 17 });
                 self.reset_server_time(msg_id, now);
                 self.message_failed(bad_msg_id, FailureKind::Other, now);
                 if self.drain_reset_at.is_none() {
@@ -2462,6 +2517,7 @@ impl Session {
                 self.pending_reset = true;
             }
             48 => {
+                self.push_trace(QueryTrace::SaltCorrected { bad_msg_id });
                 self.salts.invalidate_current();
                 self.last_future_salts_at = None;
                 self.message_failed(bad_msg_id, FailureKind::Salt, now);
@@ -2983,6 +3039,7 @@ impl Session {
     }
 
     pub fn poll_timeout(&mut self, now: Now) -> Option<f64> {
+        self.refresh_lead_gate(now);
         if !self.connected {
             return None;
         }
@@ -3041,10 +3098,14 @@ impl Session {
             }
             deadline = deadline.min(request.sent_at() + STATE_REQUEST_RETRY + 0.002);
         }
+        if let Some(at) = self.lead_gate_deadline() {
+            deadline = deadline.min(at);
+        }
         deadline.is_finite().then_some(deadline)
     }
 
     pub fn handle_timeout(&mut self, now: Now) -> Result<(), SessionError> {
+        self.refresh_lead_gate(now);
         if !self.connected {
             return Ok(());
         }
@@ -3181,6 +3242,7 @@ impl Session {
     }
 
     pub fn poll_transmit(&mut self, now: Now, rng: &mut impl SecureRandom) -> Option<Transmit> {
+        self.refresh_lead_gate(now);
         self.sync_wall_clock(now);
         self.finish_drain_reset(now, rng);
         if self.drain_reset_at.is_some() || !self.must_flush(now) {
@@ -3202,6 +3264,7 @@ impl Session {
         queries: bool,
     ) -> Option<Transmit> {
         debug_assert!(self.http, "HTTP requests on a stream transport");
+        self.refresh_lead_gate(now);
         self.sync_wall_clock(now);
         self.finish_drain_reset(now, rng);
         let draining = self.drain_reset_at.is_some();
@@ -3217,6 +3280,94 @@ impl Session {
     pub fn has_queries_to_send(&self) -> bool {
         (!self.handover && self.pending.iter().any(|id| !self.is_gated(*id)))
             || self.to_retransmit.iter().any(|id| !self.is_gated(*id))
+    }
+
+    /// The launch gate (launch sync time, Part 3): from now on only the bind and the leads the host marks
+    /// (`mark_lead`) go, until every marked lead's round has ended (`end_lead_round`, or a cancel), `LEAD_TIMEOUT`
+    /// after a lead first went out, or `LEAD_WAIT` from now with no lead marked. Once only: a gate that opened stays
+    /// open.
+    pub fn await_lead(&mut self, now: Now) {
+        self.lead_clock = self.lead_clock.max(now.mono);
+        if matches!(self.lead_gate, LeadGate::Unused) {
+            self.lead_gate = LeadGate::Closed { since: now.mono, leads: HashSet::new(), first_sent: None };
+        }
+    }
+
+    /// `id` is a lead: it goes while the gate is closed, and the gate waits for its round to end. Nothing once the
+    /// gate is open or unused.
+    pub fn mark_lead(&mut self, id: QueryId) {
+        if let LeadGate::Closed { leads, .. } = &mut self.lead_gate {
+            leads.insert(id);
+        }
+    }
+
+    /// The lead's round ended as the host sees it (its answer passed up, or it was withdrawn): the gate opens with
+    /// `how` once no marked lead is left. An unmarked id changes nothing.
+    pub fn end_lead_round(&mut self, id: QueryId, how: LeadGateOpen, now: Now) {
+        self.lead_clock = self.lead_clock.max(now.mono);
+        let LeadGate::Closed { leads, .. } = &mut self.lead_gate else {
+            return;
+        };
+        if leads.remove(&id) && leads.is_empty() {
+            self.open_lead_gate(how);
+        }
+    }
+
+    pub fn lead_gate(&self) -> LeadGateState {
+        match &self.lead_gate {
+            LeadGate::Unused => LeadGateState::Unused,
+            LeadGate::Closed { .. } => LeadGateState::Closed,
+            LeadGate::Open(how) => LeadGateState::Open(*how),
+        }
+    }
+
+    fn lead_gate_closed(&self) -> bool {
+        matches!(self.lead_gate, LeadGate::Closed { .. })
+    }
+
+    fn is_lead(&self, id: QueryId) -> bool {
+        matches!(&self.lead_gate, LeadGate::Closed { leads, .. } if leads.contains(&id))
+    }
+
+    fn open_lead_gate(&mut self, how: LeadGateOpen) {
+        let LeadGate::Closed { since, .. } = self.lead_gate else {
+            return;
+        };
+        self.lead_gate = LeadGate::Open(how);
+        self.push_trace(QueryTrace::LeadGateOpened { how, after: (self.lead_clock - since).max(0.0) });
+        if !self.pending.is_empty() || !self.to_retransmit.is_empty() {
+            self.send_before(0.0);
+        }
+    }
+
+    /// The gate's own deadlines: `LEAD_WAIT` with no lead marked, `LEAD_TIMEOUT` after a lead first went out.
+    fn lead_gate_deadline(&self) -> Option<f64> {
+        match &self.lead_gate {
+            LeadGate::Closed { first_sent: Some(at), .. } => Some(at + LEAD_TIMEOUT),
+            LeadGate::Closed { since, leads, .. } if leads.is_empty() => Some(since + LEAD_WAIT),
+            _ => None,
+        }
+    }
+
+    fn refresh_lead_gate(&mut self, now: Now) {
+        self.lead_clock = self.lead_clock.max(now.mono);
+        let how = match &self.lead_gate {
+            LeadGate::Closed { first_sent: Some(at), .. } if now.mono >= at + LEAD_TIMEOUT => LeadGateOpen::Timeout,
+            LeadGate::Closed { since, leads, .. } if leads.is_empty() && now.mono >= since + LEAD_WAIT => {
+                LeadGateOpen::NoLead
+            }
+            _ => return,
+        };
+        self.open_lead_gate(how);
+    }
+
+    fn note_leads_sent(&mut self, sent: &[(QueryId, usize)], now: Now) {
+        if let LeadGate::Closed { leads, first_sent, .. } = &mut self.lead_gate
+            && first_sent.is_none()
+            && sent.iter().any(|(id, _)| leads.contains(id))
+        {
+            *first_sent = Some(now.mono);
+        }
     }
 
     /// The key is temporary and not bound yet: no query goes out until `start_bind`'s does and is
@@ -3291,7 +3442,10 @@ impl Session {
     /// A query that may not go yet: before the temporary key is bound only the bind may, and nothing
     /// goes while the key is being destroyed (as in tdlib, a destroying session sends no queries).
     fn is_gated(&self, id: QueryId) -> bool {
-        (self.bind_gate && self.bind.as_ref().is_none_or(|(bind, _)| *bind != id)) || self.is_destroying_auth_key()
+        let is_bind = self.bind.as_ref().is_some_and(|(bind, _)| *bind == id);
+        (self.bind_gate && !is_bind)
+            || (self.lead_gate_closed() && !is_bind && !self.is_lead(id))
+            || self.is_destroying_auth_key()
     }
 
     fn in_flight_is_full(&self) -> bool {
@@ -3445,6 +3599,20 @@ impl Session {
             let id = self.pending.remove(position).expect("position is valid");
             self.pending.push_front(id);
         }
+        if let LeadGate::Closed { leads, .. } = &self.lead_gate
+            && self.pending.iter().any(|id| leads.contains(id))
+        {
+            // The session sends `pending` in order and stops at the first gated query: the leads go to the front,
+            // behind the bind, in their order.
+            let leads = leads.clone();
+            let bind = self.bind.as_ref().map(|(id, _)| *id);
+            let front: Vec<QueryId> = self.pending.iter().copied().filter(|id| Some(*id) == bind).collect();
+            let marked: Vec<QueryId> = self.pending.iter().copied().filter(|id| leads.contains(id)).collect();
+            self.pending.retain(|id| Some(*id) != bind && !leads.contains(id));
+            for id in front.into_iter().chain(marked).rev() {
+                self.pending.push_front(id);
+            }
+        }
         if queries
             && has_salt
             && !probe_first
@@ -3531,6 +3699,7 @@ impl Session {
 
         let mut future_salts_msg_id = None;
         if self.salts.needs_future_salts(server_time)
+            && (!self.lead_gate_closed() || !has_salt)
             && self.last_future_salts_at.is_none_or(|at| at + FUTURE_SALTS_RETRY < now.mono)
         {
             self.last_future_salts_at = Some(now.mono);
@@ -3765,6 +3934,7 @@ impl Session {
             self.service_requests.insert(msg_id, ServiceRequest::ResendRequest { msg_ids: ids, sent_at: now.mono });
         }
 
+        self.note_leads_sent(&query_messages, now);
         let header = MessageHeader {
             salt: self.salts.current_salt(server_time),
             session_id: self.session_id,
@@ -3918,6 +4088,9 @@ fn take_tail(source: &mut Vec<i64>, limit: usize) -> Vec<i64> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod launch_gate_tests;
 
 #[cfg(test)]
 mod sec_audit_updates_lost_tests;

@@ -11,7 +11,7 @@ use mtproto_core::rpc::{
     ApiEnvironment, PendingRequest, RequestId, RpcClient, RpcEvent, RpcRequest, SessionRole, Verification,
 };
 use mtproto_core::session::{
-    Now, QueryTrace, SEND_QUEUE_STUCK_AFTER, ServerSalt, Session, SessionConfig, SessionError,
+    LeadGateOpen, Now, QueryTrace, SEND_QUEUE_STUCK_AFTER, ServerSalt, Session, SessionConfig, SessionError,
 };
 use mtproto_core::tl::mtproto::ReqPqMulti;
 use mtproto_core::tl::{TlWrite, Writer, ids};
@@ -2189,6 +2189,17 @@ impl SessionRuntime {
                 QueryTrace::Answered { id, msg_id, response_msg_id, error: None } => {
                     format!("#{} msg_id={msg_id:#x} -> result (answer {response_msg_id:#x})", id.0)
                 }
+                QueryTrace::LeadGateOpened { how, after } => {
+                    let how = match how {
+                        LeadGateOpen::Answered => "answered",
+                        LeadGateOpen::Cancelled => "cancelled",
+                        LeadGateOpen::Timeout => "timeout",
+                        LeadGateOpen::NoLead => "no lead",
+                    };
+                    format!("launch gate opened: {how} after {after:.3} s")
+                }
+                QueryTrace::SaltCorrected { bad_msg_id } => format!("salt corrected for {bad_msg_id:#x}"),
+                QueryTrace::TimeCorrected { bad_msg_id, code } => format!("time corrected ({code}) for {bad_msg_id:#x}"),
             };
             self.log(callbacks, LogLevel::Info, &line);
         }
