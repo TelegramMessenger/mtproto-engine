@@ -229,7 +229,8 @@ pub enum LeadGateState {
     Open(LeadGateOpen),
 }
 
-/// `since`: when the session was told to await a lead; `leads`: the marked leads whose round has not ended;
+/// `since`: when the session was told to await a lead; `leads`: the marked leads whose round has not ended (a lead
+/// taken out of the session and sent again stays marked);
 /// `first_sent`: when a lead first went out.
 #[derive(Debug, Clone)]
 enum LeadGate {
@@ -1485,12 +1486,8 @@ impl Session {
 
     pub fn cancel(&mut self, id: QueryId) -> CancelOutcome {
         let was_full = self.in_flight_is_full();
-        if let LeadGate::Closed { leads, .. } = &mut self.lead_gate
-            && leads.remove(&id)
-            && leads.is_empty()
-        {
-            self.open_lead_gate(LeadGateOpen::Cancelled);
-        }
+        // A lead stays marked: the RPC layer also takes queries back to send them again (a new initConnection
+        // wrapper, a released query), and only the host's cancel ends a lead's round (`end_lead_round`).
         let Some(query) = self.queries.remove(&id) else {
             return CancelOutcome::NotFound;
         };

@@ -261,12 +261,17 @@ fn four_leads_open_after_the_last() {
 }
 
 #[test]
-fn cancelling_the_lead_opens() {
+fn a_lead_taken_back_stays_marked() {
+    // The RPC layer cancels a query in the session to send it again (a new initConnection wrapper): the lead's
+    // round goes on.
     let mut g = Gate::new(true, valid_salts());
     g.send(1);
     g.send_lead(2);
-    assert_eq!(g.tags(), vec![2]);
     g.session.cancel(QueryId(2));
+    assert_eq!(g.session.lead_gate(), LeadGateState::Closed);
+    g.send(2);
+    assert_eq!(g.tags(), vec![2]);
+    g.session.end_lead_round(QueryId(2), LeadGateOpen::Cancelled, g.now);
     assert_eq!(g.session.lead_gate(), LeadGateState::Open(LeadGateOpen::Cancelled));
     assert_eq!(g.tags(), vec![1]);
 }
