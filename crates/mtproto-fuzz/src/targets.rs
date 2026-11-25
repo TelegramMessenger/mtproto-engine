@@ -1169,6 +1169,7 @@ fn rpc_case(seed: u64) -> CaseResult {
                 expected_response_size: g.u32() % (1 << 20),
                 without_updates: g.one_in(3),
                 delegate_retry_decisions: g.one_in(3),
+                lead: false,
             };
             let invoke_after = g.one_in(5).then(|| RequestId(g.below(next as usize) as u64));
             let body = vec![0x88, 0x77, 0x66, 0x55, (next & 0xff) as u8, 0, 0, 0];

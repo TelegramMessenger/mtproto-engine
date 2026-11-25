@@ -11,6 +11,7 @@ pub use wrap::{
 use crate::crypto::SecureRandom;
 use crate::msg_id::msg_id_time;
 use crate::session::{
+    LeadGateOpen,
     BindRequest, CancelOutcome, DestroyAuthKeyOutcome, HttpWait, Now, PROTOCOL_ERROR_PREFIX, QueryId, QueryOptions,
     RESPONSE_UNPACK_FAILED, ServerSalt, Session, SessionError, SessionEvent, Transmit,
 };
@@ -59,6 +60,8 @@ pub struct RequestFlags {
     pub expected_response_size: u32,
     pub without_updates: bool,
     pub delegate_retry_decisions: bool,
+    /// The launch lead (launch sync time, Part 3): on a session awaiting one, nothing else goes until its round ends.
+    pub lead: bool,
 }
 
 impl Default for RequestFlags {
@@ -73,6 +76,7 @@ impl Default for RequestFlags {
             expected_response_size: 0,
             without_updates: false,
             delegate_retry_decisions: false,
+            lead: false,
         }
     }
 }
@@ -495,6 +499,9 @@ impl RpcClient {
         }
         let seq = self.next_seq;
         self.next_seq += 1;
+        if request.flags.lead {
+            self.session.mark_lead(id.into());
+        }
         self.requests.insert(id, RequestState::new(request, seq, now));
         self.order.insert(seq, id);
         self.parked.insert(seq, id);
@@ -527,6 +534,9 @@ impl RpcClient {
         self.next_seq += 1;
         state.in_session = false;
         state.init_generation = None;
+        if state.request.flags.lead {
+            self.session.mark_lead(id.into());
+        }
         self.order.insert(state.seq, id);
         self.parked.insert(state.seq, id);
         self.requests.insert(id, state);
@@ -555,6 +565,9 @@ impl RpcClient {
         let Some(state) = self.remove_request(id) else {
             return false;
         };
+        if state.request.flags.lead {
+            self.session.end_lead_round(id.into(), LeadGateOpen::Cancelled, now);
+        }
         if state.in_session
             && let CancelOutcome::RemovedInFlight { msg_id } = self.session.cancel(id.into())
         {
@@ -610,6 +623,9 @@ impl RpcClient {
 
     pub fn fail_request(&mut self, id: RequestId, code: i32, message: &str, now: Now) {
         if let Some(state) = self.remove_request(id) {
+            if state.request.flags.lead {
+                self.session.end_lead_round(id.into(), LeadGateOpen::Cancelled, now);
+            }
             if state.in_session {
                 self.session.cancel(id.into());
             }
@@ -809,6 +825,9 @@ impl RpcClient {
                     self.unlist_from_session_reset(id);
                 }
                 if let Some(state) = self.finish(id) {
+                    if state.request.flags.lead {
+                        self.session.end_lead_round(id.into(), LeadGateOpen::Answered, now);
+                    }
                     if state.init_generation == Some(self.init_generation)
                         && let Some(environment) = &self.environment
                         && self.stored_init_hash.as_deref() != Some(environment.init_hash.as_str())
@@ -870,9 +889,20 @@ impl RpcClient {
         }
     }
 
+    /// An error answer: a lead's round ends unless the RPC layer sends it again at once (`handle_error_resends`).
     fn handle_error(&mut self, id: RequestId, code: i32, message: String, response_time: f64, now: Now) {
+        let lead = self.requests.get(&id).is_some_and(|state| state.request.flags.lead);
+        let resent = self.handle_error_resends(id, code, message, response_time, now);
+        if lead && !resent {
+            self.session.end_lead_round(id.into(), LeadGateOpen::Answered, now);
+        }
+    }
+
+    /// True when the request goes again at once without the host (an expired temporary key's new bind, MSG_WAIT_*
+    /// and CONNECTION_NOT_INITED): the launch gate stays closed through those.
+    fn handle_error_resends(&mut self, id: RequestId, code: i32, message: String, response_time: f64, now: Now) -> bool {
         let Some(state) = self.requests.get(&id) else {
-            return;
+            return false;
         };
         let flags = state.request.flags;
         let dependency = state.request.invoke_after;
@@ -880,16 +910,16 @@ impl RpcClient {
 
         if is_local_terminal_error(&message) {
             self.surface(id, code, message, response_time, now);
-            return;
+            return false;
         }
         if code == 401 && message == "AUTH_KEY_PERM_EMPTY" {
             let rejections = self.requests.get(&id).map_or(0, |state| state.temporary_key_rejections);
             if self.role == SessionRole::Cdn && rejections + 1 >= CDN_TEMPORARY_KEY_REJECTIONS {
                 self.surface(id, code, message, response_time, now);
-                return;
+                return false;
             }
             self.park_for_temporary_key(id, now);
-            return;
+            return true;
         }
         if code == 401 && !message.contains("SESSION_PASSWORD_NEEDED") {
             match self.role {
@@ -904,7 +934,7 @@ impl RpcClient {
                             state.waiting_for_token = true;
                         }
                         self.leave_session(id);
-                        return;
+                        return false;
                     }
                 }
                 _ => {}
@@ -915,7 +945,7 @@ impl RpcClient {
                 state.waiting_for_dependency = dependency;
             }
             self.requeue(id, 0.0, now);
-            return;
+            return true;
         }
         if is_server_error(code) {
             let state = self.requests.get_mut(&id).expect("request exists");
@@ -939,12 +969,12 @@ impl RpcClient {
                     flood_wait_text,
                     server_errors,
                 });
-                return;
+                return false;
             }
             if flags.retry_server_errors {
                 let delay = server_error_delay(state.server_errors);
                 self.requeue(id, delay, now);
-                return;
+                return false;
             }
         }
         let is_flood = (code == 420 && !message.contains("FROZEN_METHOD_INVALID"))
@@ -967,14 +997,14 @@ impl RpcClient {
                     flood_wait_text: Some(message),
                     server_errors,
                 });
-                return;
+                return false;
             }
             if flags.report_flood_wait {
                 self.events.push_back(RpcEvent::FloodWaitReported { id, message: message.clone() });
             }
             if flags.automatic_flood_wait {
                 self.requeue(id, delay, now);
-                return;
+                return false;
             }
         }
         if code == 400 && (message.contains("CONNECTION_NOT_INITED") || message.contains("CONNECTION_LAYER_INVALID")) {
@@ -983,27 +1013,28 @@ impl RpcClient {
             if state.not_inited_retries <= MAX_CONNECTION_NOT_INITED_RETRIES {
                 self.invalidate_initialization();
                 self.requeue(id, 0.0, now);
-                return;
+                return true;
             }
         }
         if code == 403 && self.role != SessionRole::Cdn {
             if let Some(nonce) = message.strip_prefix("APNS_VERIFY_CHECK_") {
                 let kind = VerificationKind::Apns { nonce: nonce.to_string() };
                 self.park_for_verification(id, kind, now);
-                return;
+                return false;
             }
             if let Some(rest) = message.strip_prefix("RECAPTCHA_CHECK_")
                 && let Some((method, site_key)) = rest.split_once("__")
             {
                 let kind = VerificationKind::Recaptcha { method: method.to_string(), site_key: site_key.to_string() };
                 self.park_for_verification(id, kind, now);
-                return;
+                return false;
             }
         }
         if code == 406 && is_main {
             self.events.push_back(RpcEvent::SoftAuthReset { message: message.clone() });
         }
         self.surface(id, code, message, response_time, now);
+        false
     }
 
     fn surface(&mut self, id: RequestId, code: i32, message: String, response_time: f64, now: Now) {
@@ -1247,3 +1278,6 @@ fn is_updates_too_long(body: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod launch_gate_tests;

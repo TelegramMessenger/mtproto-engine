@@ -3360,6 +3360,18 @@ impl Session {
         self.open_lead_gate(how);
     }
 
+    /// A marked lead waits in the queue and could go in the next packet (connected, the key bound, a valid salt):
+    /// what `lg_lead_first` reads, for the RPC layer's seeded check.
+    #[cfg(test)]
+    pub(crate) fn lead_sendable(&mut self, now: Now) -> bool {
+        let server_time = self.server_time(now);
+        self.connected
+            && !self.bind_gate
+            && !self.handover
+            && self.salts.has_valid_salt(server_time)
+            && self.pending.iter().chain(self.to_retransmit.iter()).any(|id| self.is_lead(*id))
+    }
+
     fn note_leads_sent(&mut self, sent: &[(QueryId, usize)], now: Now) {
         if let LeadGate::Closed { leads, first_sent, .. } = &mut self.lead_gate
             && first_sent.is_none()

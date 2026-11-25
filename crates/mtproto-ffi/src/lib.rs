@@ -682,6 +682,7 @@ unsafe fn request(value: &MTRequest) -> RpcRequest {
             timeout_timer: flags & 32 != 0,
             without_updates: flags & 64 != 0,
             delegate_retry_decisions: flags & 128 != 0,
+            lead: false,
             expected_response_size: value.expected_response_size,
         },
         invoke_after: (value.invoke_after != 0).then_some(RequestId(value.invoke_after)),
