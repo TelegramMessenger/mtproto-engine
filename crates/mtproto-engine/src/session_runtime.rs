@@ -179,6 +179,9 @@ pub struct SessionRuntime {
     /// The launch gate (launch sync time, Part 3): when the host told the session to await a lead, kept for a session
     /// core made later (the key's install, a retired core's successor) until a core's gate opened.
     lead_awaited_at: Option<Now>,
+    /// When a retired core's lead first went out while its gate was closed: the next core counts `LEAD_TIMEOUT` from
+    /// it, not from its own send of the lead.
+    lead_first_sent: Option<f64>,
     progress: Option<ProgressTracking>,
     frame_watch: Option<FrameWatch>,
     acknowledged_out: u64,
@@ -264,6 +267,7 @@ impl SessionRuntime {
             network_available: true,
             last_state: None,
             lead_awaited_at: None,
+            lead_first_sent: None,
             progress: None,
             frame_watch: None,
             acknowledged_out: 0,
@@ -398,6 +402,9 @@ impl SessionRuntime {
         session.set_online(self.setup.online, now);
         if let Some(at) = self.lead_awaited_at {
             session.await_lead(at);
+            if let Some(sent) = self.lead_first_sent {
+                session.inherit_lead_first_sent(sent);
+            }
         }
         let mut rpc = RpcClient::new(session, self.setup.role, self.setup.environment.clone(), init_hash);
         if !self.auth_token_ready {
@@ -439,8 +446,11 @@ impl SessionRuntime {
         let Some(mut rpc) = self.rpc.take() else {
             return;
         };
-        if rpc.session().lead_gate() != LeadGateState::Closed {
+        if rpc.session().lead_gate() == LeadGateState::Closed {
+            self.lead_first_sent = rpc.session().lead_first_sent();
+        } else {
             self.lead_awaited_at = None;
+            self.lead_first_sent = None;
         }
         self.undelivered.extend(rpc.drain_events().into_iter().filter(|event| {
             !matches!(

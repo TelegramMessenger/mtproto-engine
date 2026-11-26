@@ -3324,6 +3324,23 @@ impl Session {
         }
     }
 
+    /// While the gate is closed, when a lead first went out: a session core made in this one's place counts
+    /// `LEAD_TIMEOUT` from then (`inherit_lead_first_sent`).
+    pub fn lead_first_sent(&self) -> Option<f64> {
+        match &self.lead_gate {
+            LeadGate::Closed { first_sent, .. } => *first_sent,
+            _ => None,
+        }
+    }
+
+    /// A lead of this gate first went out at `at` (monotonic) on a session core this one replaces: `LEAD_TIMEOUT`
+    /// counts from then, whatever became of it, unless a lead went out here earlier. Nothing unless the gate is closed.
+    pub fn inherit_lead_first_sent(&mut self, at: f64) {
+        if let LeadGate::Closed { first_sent, .. } = &mut self.lead_gate {
+            *first_sent = Some(first_sent.map_or(at, |own| own.min(at)));
+        }
+    }
+
     fn lead_gate_closed(&self) -> bool {
         matches!(self.lead_gate, LeadGate::Closed { .. })
     }
@@ -3353,12 +3370,18 @@ impl Session {
         }
     }
 
-    /// The gate's own deadlines: `LEAD_WAIT` with no lead marked, `LEAD_TIMEOUT` after a lead first went out.
+    /// The gate's own deadlines: `LEAD_WAIT` with no lead marked, `LEAD_TIMEOUT` after a lead first went out, the
+    /// earlier when both apply (a first send inherited from a retired core whose lead was cancelled before this one
+    /// took it up).
     fn lead_gate_deadline(&self) -> Option<f64> {
-        match &self.lead_gate {
-            LeadGate::Closed { first_sent: Some(at), .. } => Some(at + LEAD_TIMEOUT),
-            LeadGate::Closed { since, admitted, .. } if admitted.is_empty() => Some(since + LEAD_WAIT),
-            _ => None,
+        let LeadGate::Closed { since, admitted, first_sent, .. } = &self.lead_gate else {
+            return None;
+        };
+        let timeout = first_sent.map(|at| at + LEAD_TIMEOUT);
+        let no_lead = admitted.is_empty().then(|| since + LEAD_WAIT);
+        match (timeout, no_lead) {
+            (Some(timeout), Some(no_lead)) => Some(timeout.min(no_lead)),
+            (timeout, no_lead) => timeout.or(no_lead),
         }
     }
 

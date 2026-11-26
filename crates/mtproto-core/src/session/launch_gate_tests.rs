@@ -244,6 +244,44 @@ fn lead_timeout_counts_from_the_first_send() {
     assert_eq!(g.tags(), vec![1]);
 }
 
+/// A core made in a retired one's place inherits when the lead first went out there: LEAD_TIMEOUT counts from then,
+/// though the lead goes out here later.
+#[test]
+fn an_inherited_first_send_starts_lead_timeout() {
+    let mut g = Gate::new(true, valid_salts());
+    let inherited = g.now.mono - 4.0;
+    g.session.inherit_lead_first_sent(inherited);
+    g.send(1);
+    g.send_lead(2);
+    assert_eq!(g.tags(), vec![2]);
+    let deadline = g.session.poll_timeout(g.now).expect("a deadline");
+    assert!(deadline <= inherited + LEAD_TIMEOUT + 0.01, "the inherited timeout: {deadline} vs {inherited}");
+    g.advance(inherited + LEAD_TIMEOUT - 0.1 - g.now.mono);
+    let _ = g.session.handle_timeout(g.now);
+    assert_eq!(g.session.lead_gate(), LeadGateState::Closed);
+    g.advance(0.2);
+    let _ = g.session.handle_timeout(g.now);
+    assert_eq!(g.session.lead_gate(), LeadGateState::Open(LeadGateOpen::Timeout));
+    assert_eq!(g.tags(), vec![1]);
+}
+
+/// An inherited first send with no lead marked here (it was cancelled between the cores): LEAD_WAIT, the earlier
+/// deadline, is the one the session wakes for.
+#[test]
+fn an_inherited_first_send_without_a_lead_wakes_at_lead_wait() {
+    let mut g = Gate::new(true, valid_salts());
+    let since = g.now.mono;
+    g.session.inherit_lead_first_sent(since);
+    g.send(1);
+    assert_eq!(g.tags(), Vec::<u32>::new());
+    let deadline = g.session.poll_timeout(g.now).expect("a deadline");
+    assert!(deadline <= since + LEAD_WAIT + 0.01, "LEAD_WAIT: {deadline} vs {since}");
+    g.advance(since + LEAD_WAIT - g.now.mono);
+    let _ = g.session.handle_timeout(g.now);
+    assert_eq!(g.session.lead_gate(), LeadGateState::Open(LeadGateOpen::NoLead));
+    assert_eq!(g.tags(), vec![1]);
+}
+
 #[test]
 fn four_leads_open_after_the_last() {
     let mut g = Gate::new(true, valid_salts());

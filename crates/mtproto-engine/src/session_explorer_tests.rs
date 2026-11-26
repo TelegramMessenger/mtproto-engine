@@ -3782,3 +3782,45 @@ fn a_core_made_on_a_live_connection_after_lead_wait_keeps_the_queued_lead() {
     let rpc = runtime.rpc.as_mut().expect("a core");
     assert_eq!(rpc.session().lead_gate(), LeadGateState::Closed, "the queued lead keeps the gate closed");
 }
+
+/// A session core retired after its lead went out (a new key 6 s later): the next core's gate opens LEAD_TIMEOUT after
+/// the lead first went out on the retired core, "whatever became of it", not LEAD_TIMEOUT after it goes out again.
+#[test]
+fn a_new_session_core_counts_lead_timeout_from_the_first_send() {
+    use mtproto_core::session::{LEAD_TIMEOUT, QueryId};
+    let start = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+    let at = |seconds: f64| Now { mono: start.mono + seconds, unix: start.unix + seconds };
+    let mut rng = OsRandom::new();
+    let setup =
+        keyed_setup(vec![DcAddress { host: "127.0.0.1".into(), port: 1, secret: None }], TransportPreference::Tcp, start);
+    let mut runtime = SessionRuntime::new(SessionHandle(1), setup, Token(16), start, &mut rng);
+    runtime.await_lead(start);
+    runtime.send(plain_request(4), start);
+    let mut lead = plain_request(5);
+    lead.flags.lead = true;
+    runtime.send(lead, start);
+    let flush = |rpc: &mut RpcClient, from: f64, rng: &mut OsRandom| {
+        for step in 0..10 {
+            let _ = rpc.poll_transmit(at(from + 0.002 * f64::from(step)), rng);
+        }
+        assert!(rpc.session().was_transmitted(QueryId(5)), "the lead goes out");
+        assert!(!rpc.session().was_transmitted(QueryId(4)), "alone");
+    };
+    let first_sent = 1.0;
+    let rpc = runtime.rpc.as_mut().expect("a core");
+    rpc.connection_opened(at(first_sent));
+    flush(rpc, first_sent, &mut rng);
+    runtime.retire_rpc(at(7.0));
+    runtime.install_key(material(&AuthKey::new([7u8; 256]), at(7.0)), at(7.0), &mut rng);
+    let rpc = runtime.rpc.as_mut().expect("a new core");
+    rpc.connection_opened(at(7.0));
+    flush(rpc, 7.0, &mut rng);
+    rpc.handle_timeout(at(first_sent + LEAD_TIMEOUT - 0.01)).unwrap();
+    assert_eq!(rpc.session().lead_gate(), LeadGateState::Closed, "not before");
+    rpc.handle_timeout(at(first_sent + LEAD_TIMEOUT + 0.01)).unwrap();
+    assert_eq!(
+        rpc.session().lead_gate(),
+        LeadGateState::Open(LeadGateOpen::Timeout),
+        "LEAD_TIMEOUT after the lead first went out, on the retired core"
+    );
+}
