@@ -1488,7 +1488,8 @@ impl Session {
     pub fn cancel(&mut self, id: QueryId) -> CancelOutcome {
         let was_full = self.in_flight_is_full();
         // A lead stays marked: the RPC layer also takes queries back to send them again (a new initConnection
-        // wrapper, a released query), and only the host's cancel ends a lead's round (`end_lead_round`).
+        // wrapper, a released query), and only the RPC layer ends a lead's round (`end_lead_round`: its answer, the
+        // host's cancel, a local failure).
         let Some(query) = self.queries.remove(&id) else {
             return CancelOutcome::NotFound;
         };
@@ -3325,6 +3326,15 @@ impl Session {
 
     fn lead_gate_closed(&self) -> bool {
         matches!(self.lead_gate, LeadGate::Closed { .. })
+    }
+
+    /// The marked leads whose round has not ended, for the RPC layer's bookkeeping check.
+    #[cfg(debug_assertions)]
+    pub(crate) fn leads_waited_for(&self) -> Vec<QueryId> {
+        match &self.lead_gate {
+            LeadGate::Closed { leads, .. } => leads.iter().copied().collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// A lead that may go while the gate is closed (its round ended or not).

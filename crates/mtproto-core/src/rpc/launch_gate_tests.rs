@@ -1,9 +1,9 @@
 //! The launch gate at the RPC layer (launch sync time, Part 3): a lead's round ends at its answer as the host sees it
-//! (a result, a definite error, a server error or flood wait whose retry the host decides) or the host's cancel; the
-//! errors the RPC layer resolves by sending the lead again at once (an expired temporary key, CONNECTION_NOT_INITED,
-//! MSG_WAIT_*) keep the gate closed. Then the seeded check: random schedules, every packet held to the Booleans of
-//! TelegramCore's `Model/LaunchGate.lean` theorems (`lg_no_interference`, `lg_lead_first`, `lg_one_round_trip`) and every
-//! opening to `opensBy`.
+//! (a result, a definite error, a server error or flood wait whose retry the host decides), the host's cancel or a
+//! local failure before it went out (a wrapper too large); the errors the RPC layer resolves by sending the lead again
+//! at once (an expired temporary key, CONNECTION_NOT_INITED, MSG_WAIT_*) keep the gate closed. Then the seeded check:
+//! random schedules, every packet held to the Booleans of TelegramCore's `Model/LaunchGate.lean` theorems
+//! (`lg_no_interference`, `lg_lead_first`, `lg_one_round_trip`) and every opening to `opensBy`.
 
 use super::*;
 use crate::auth_key::AuthKey;
@@ -100,19 +100,38 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::with_environment(environment())
+    }
+
+    fn with_environment(environment: ApiEnvironment) -> Self {
         let mut rng = XorShiftRandom::new(9);
         let now = Now { mono: 10.0, unix: START };
+        let client = Self::client(environment, now, &mut rng);
+        let mut server = ServerPeer::new(key(), START);
+        server.salt = 5;
+        Self { client, server, rng, now }
+    }
+
+    /// A connected client whose session awaits a lead from `now`.
+    fn client(environment: ApiEnvironment, now: Now, rng: &mut XorShiftRandom) -> RpcClient {
         let salts = [
             ServerSalt { salt: 5, valid_since: START - 10.0, valid_until: START + 100_000.0 },
             ServerSalt { salt: 6, valid_since: START + 100_000.0, valid_until: START + 200_000.0 },
         ];
-        let mut session = Session::new(SessionConfig::default(), key(), &salts, 0.0, now, &mut rng);
+        let mut session = Session::new(SessionConfig::default(), key(), &salts, 0.0, now, rng);
         session.await_lead(now);
         session.connection_opened(now);
-        let client = RpcClient::new(session, SessionRole::Main, Some(environment()), None);
-        let mut server = ServerPeer::new(key(), START);
-        server.salt = 5;
-        Self { client, server, rng, now }
+        RpcClient::new(session, SessionRole::Main, Some(environment), None)
+    }
+
+    /// The runtime retires the client while its gate is closed (a new key): the next one awaits the lead too and
+    /// adopts every request the old one held (`retire_rpc`, `create_rpc`).
+    fn retire(&mut self) {
+        let next = Self::client(environment(), self.now, &mut self.rng);
+        let old = std::mem::replace(&mut self.client, next);
+        for pending in old.into_pending() {
+            self.client.adopt(pending, self.now);
+        }
     }
 
     fn advance(&mut self, seconds: f64) {
@@ -291,6 +310,67 @@ fn failing_a_lead_opens() {
     h.client.fail_request(RequestId(2), 500, "TIMEOUT", h.now);
     assert_eq!(h.gate(), LeadGateState::Open(LeadGateOpen::Cancelled));
     assert_eq!(h.tags(), vec![1]);
+}
+
+/// The host withdraws the lead before it went out (a poll restarted early): its round ends with the cancel.
+#[test]
+fn cancelling_a_lead_before_it_went_out_opens() {
+    let mut h = Harness::new();
+    h.send(1, false, None);
+    h.send(2, true, None);
+    assert!(!h.client.session().was_transmitted(QueryId(2)), "the lead has not gone out");
+    assert!(h.client.cancel(RequestId(2), h.now));
+    assert_eq!(h.gate(), LeadGateState::Open(LeadGateOpen::Cancelled));
+    assert_eq!(h.tags(), vec![1]);
+}
+
+/// A lead whose initConnection wrapper is too large fails locally (REQUEST_INVALID_SIZE) before it ever goes out: no
+/// answer will end its round, and with no lead sent no LEAD_TIMEOUT runs, so the failure itself must end it. With a
+/// sane environment the host's next request goes out.
+#[test]
+fn a_lead_failing_locally_before_it_went_out_opens() {
+    let mut huge = environment();
+    huge.device_model = "x".repeat(MAX_WRAPPER_BYTES);
+    let mut h = Harness::with_environment(huge);
+    h.send(2, true, None);
+    let failed = h.client.drain_events().into_iter().any(|event| {
+        matches!(event, RpcEvent::Failed { id: RequestId(2), code: 400, message, .. } if message == REQUEST_INVALID_SIZE)
+    });
+    assert!(failed, "the lead fails locally");
+    h.advance(LEAD_WAIT + LEAD_TIMEOUT + 1.0);
+    h.client.update_environment(environment(), None, h.now);
+    h.send(1, false, None);
+    assert_eq!(h.tags(), vec![1], "the plain request goes out");
+    assert_eq!(h.gate(), LeadGateState::Open(LeadGateOpen::Cancelled));
+}
+
+/// A lead whose round ended at an error the host decides on is marked again on the client it moves to (a retired
+/// core's successor adopts it): the host's refusal there ends its round again, or the gate waits on for a request it
+/// no longer holds.
+#[test]
+fn refusing_a_moved_leads_retry_ends_its_round() {
+    let mut h = Harness::new();
+    h.send(9, false, None);
+    h.send(1, true, None);
+    h.send(2, true, None);
+    let calls = h.calls();
+    assert_eq!(calls.iter().map(|(_, tag)| *tag).collect::<Vec<_>>(), vec![1, 2]);
+    h.reply(rpc_error(msg_of(&calls, 1), 500, "INTERNAL"));
+    let decision = h
+        .client
+        .drain_events()
+        .into_iter()
+        .any(|event| matches!(event, RpcEvent::RetryDecisionRequired { id: RequestId(1), .. }));
+    assert!(decision, "lead 1's retry is the host's");
+    assert_eq!(h.gate(), LeadGateState::Closed, "lead 2's round goes on");
+    h.retire();
+    let calls = h.calls();
+    assert_eq!(calls.iter().map(|(_, tag)| *tag).collect::<Vec<_>>(), vec![2], "lead 2 again, on the new client");
+    h.reply(rpc_result(msg_of(&calls, 2), &bool_true()));
+    assert_eq!(h.gate(), LeadGateState::Closed, "lead 1, marked again, waits for the host's decision");
+    h.client.decide_retry(RequestId(1), false, h.now);
+    assert_eq!(h.gate(), LeadGateState::Open(LeadGateOpen::Answered));
+    assert_eq!(h.tags(), vec![9]);
 }
 
 #[test]

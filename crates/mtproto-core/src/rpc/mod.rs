@@ -551,6 +551,11 @@ impl RpcClient {
             self.requeue(id, decision.delay, now);
             self.dispatch_ready(now);
         } else if let Some(state) = self.finish(id) {
+            // The lead's round ended at the error answer, but a client that adopted it from a retired one marked it
+            // again (nothing in the client that saw the error).
+            if state.request.flags.lead {
+                self.session.end_lead_round(id.into(), LeadGateOpen::Answered, now);
+            }
             self.events.push_back(RpcEvent::Failed {
                 id,
                 code: decision.code,
@@ -725,7 +730,13 @@ impl RpcClient {
                 .is_some_and(|length| length <= wrap::MAX_WRAPPER_BYTES)
             });
             if !fits {
+                let lead = self.requests.get(&id).is_some_and(|state| state.request.flags.lead);
                 self.surface(id, 400, REQUEST_INVALID_SIZE.to_string(), now.unix, now);
+                // Failed before it ever went out: no answer will end a lead's round, and no LEAD_TIMEOUT runs for a
+                // lead never sent. Withdrawn, as the host's cancel withdraws it.
+                if lead {
+                    self.session.end_lead_round(id.into(), LeadGateOpen::Cancelled, now);
+                }
                 continue;
             }
             let environment = anonymous.as_ref().or(self.environment.as_ref());
@@ -788,6 +799,16 @@ impl RpcClient {
         }
         assert_eq!(parked, self.parked.len(), "parked holds only live requests");
         assert_eq!(timeout_timer, self.timeout_timer_in_session, "timeout timer count");
+        // Only this client ends a lead's round: one it no longer holds would keep the launch gate closed with no
+        // deadline. Handing over, it puts nothing into the session and the gate admits nothing more.
+        if !self.handover {
+            for lead in self.session.leads_waited_for() {
+                assert!(
+                    self.requests.contains_key(&RequestId::from(lead)),
+                    "a lead the gate waits for is a live request"
+                );
+            }
+        }
     }
 
     #[cfg(not(debug_assertions))]
