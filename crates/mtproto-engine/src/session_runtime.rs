@@ -55,6 +55,10 @@ pub const READ_BUDGET_PER_TURN: usize = 512 * 1024;
 pub const RACE_AFTER: f64 = 1.0;
 pub const RACE_SILENT_AFTER: f64 = 1.5;
 pub const RACE_VERIFY_TIMEOUT: f64 = 4.0;
+/// A racer for a slow connect that has not connected in this long gives way to the next address,
+/// while the primary goes on to its connect timeout: one address that swallows SYNs (a blackholed
+/// family, a filtered port) does not hold the only racer for the whole timeout.
+pub const RACE_STALL_AFTER: f64 = 2.0;
 pub const RACER_MAX_CHUNKS: usize = 2;
 pub const PROXY_PADDING_BLOCKS: usize = 15;
 pub const RACE_RETRY_BASE: f64 = 1.0;
@@ -1471,8 +1475,30 @@ impl SessionRuntime {
                 self.racer_check =
                     (silent || suspect).then(|| RacerCheck { nonce: rng.array(), sent: false, promote_at: None });
             }
-            Err(_) => self.back_off_racing(now),
+            Err(_) => {
+                // As the primary's failed connect: the next racer goes to another address.
+                self.note_address(index, false, now);
+                self.back_off_racing(now);
+            }
         }
+    }
+
+    /// A racer started for a slow connect, with neither it nor the primary connected yet.
+    fn racer_stalls(&self) -> bool {
+        self.racer_check.is_none()
+            && self.racer.as_ref().is_some_and(|racer| !racer.is_tcp_connected())
+            && self.connection.as_ref().is_some_and(|primary| !primary.is_tcp_connected())
+    }
+
+    /// Drops a stalled racer (its address counts as failed for this session, no `AddressResult`: it
+    /// may only be slow) and races the next best address at once.
+    fn rotate_stalled_racer(&mut self, registry: &Registry, now: Now, resolver: &mut dyn Resolve, rng: &mut OsRandom) {
+        let Some(index) = self.racer.as_ref().map(|racer| racer.address_index) else {
+            return;
+        };
+        self.drop_racer(registry);
+        self.note_address(index, false, now);
+        self.start_racer(registry, now, resolver, rng);
     }
 
     fn race_deadline(&self, now: Now, config: &EngineConfig) -> Option<f64> {
@@ -1480,7 +1506,13 @@ impl SessionRuntime {
             return Some(at.max(now.mono) + 0.001);
         }
         if let Some(racer) = &self.racer {
-            let limit = if self.racer_check.is_some() { RACE_VERIFY_TIMEOUT } else { config.connect_timeout };
+            let limit = if self.racer_check.is_some() {
+                RACE_VERIFY_TIMEOUT
+            } else if self.racer_stalls() {
+                RACE_STALL_AFTER
+            } else {
+                config.connect_timeout
+            };
             return Some(racer.started_at + limit + 0.01);
         }
         let primary = self.connection.as_ref()?;
@@ -2425,6 +2457,9 @@ impl SessionRuntime {
             }
         }
         self.start_racer(registry, now, resolver, rng);
+        if self.racer_stalls() && self.racer.as_ref().is_some_and(|racer| now.mono - racer.started_at >= RACE_STALL_AFTER) {
+            self.rotate_stalled_racer(registry, now, resolver, rng);
+        }
         let racer_limit = if self.racer_check.is_some() { RACE_VERIFY_TIMEOUT } else { config.connect_timeout };
         if self.racer_check.is_none_or(|check| check.promote_at.is_none())
             && self.racer.as_ref().is_some_and(|racer| now.mono - racer.started_at > racer_limit)
