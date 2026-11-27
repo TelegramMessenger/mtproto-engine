@@ -693,6 +693,13 @@ unsafe fn engine<'a>(pointer: *mut MTEngine) -> Option<&'a Engine> {
     if pointer.is_null() { None } else { Some(unsafe { &(*pointer).engine }) }
 }
 
+/// initConnection flags added to every initConnection of every engine in the process (device facts, such as Telegram
+/// Android's 1024 on an emulator); bits 0 and 1 stay the engine's. Takes effect for initConnections written after it.
+#[unsafe(no_mangle)]
+pub extern "C" fn mt_set_init_connection_flags(flags: i32) {
+    mtproto_engine::mtproto_core::rpc::set_init_connection_extra_flags(flags);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn mt_engine_abi_version() -> u32 {
     ABI_VERSION

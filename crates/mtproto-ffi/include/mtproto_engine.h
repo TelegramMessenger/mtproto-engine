@@ -407,6 +407,10 @@ const uint8_t *mt_buffer_data(const MTBuffer *buffer);
 size_t mt_buffer_length(const MTBuffer *buffer);
 void mt_buffer_free(MTBuffer *buffer);
 
+/* initConnection flags added to every initConnection of every engine in the process (device facts, such as Telegram
+   Android's 1024 on an emulator); bits 0 and 1 stay the engine's. Takes effect for initConnections written after it. */
+void mt_set_init_connection_flags(int32_t flags);
+
 uint32_t mt_engine_abi_version(void);
 
 #ifdef __cplusplus
