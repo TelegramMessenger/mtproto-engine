@@ -1680,6 +1680,30 @@ fn a_fresh_connection_waits_out_a_deep_queue_behind_another_upload() {
     engine.shutdown();
 }
 
+/// The first two addresses swallow the connect (no SYN answer): the racer started after a second for
+/// the slow primary gives way to the third address after `RACE_STALL_AFTER`, instead of holding the
+/// only racer slot until the connect timeout.
+#[test]
+fn a_stalled_racer_gives_way_to_the_next_address() {
+    let key = random_key(88);
+    let server = TestServer::start(vec![key.clone()], ServerOptions::default());
+    let collector = Arc::new(Collector::default());
+    let engine = engine(&collector, 1);
+    let mut main = setup(&server, &key, SessionRole::Main);
+    main.addresses = vec![
+        DcAddress { host: "192.0.2.1".into(), port: 443, secret: None },
+        DcAddress { host: "192.0.2.2".into(), port: 443, secret: None },
+        DcAddress { host: "127.0.0.1".into(), port: server.address.port(), secret: None },
+    ];
+    let main = engine.create_session(main);
+    let sent = Instant::now();
+    engine.send(main, request(1, 1));
+    assert!(collector.wait(Duration::from_secs(30), |events| completions(events, main) == 1));
+    let took = sent.elapsed().as_secs_f64();
+    assert!(took < 8.0, "the call took {took:.1} s: the stalled racer held its slot");
+    engine.shutdown();
+}
+
 #[test]
 fn racers_learn_which_alternate_is_dead_while_the_primary_is_held() {
     let key = random_key(87);
