@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 pub use wrap::{
     ApiEnvironment, ClientProxy, INIT_CONNECTION, INPUT_CLIENT_PROXY, INVOKE_WITH_APNS_SECRET, INVOKE_WITH_RECAPTCHA,
-    MAX_WRAPPER_BYTES, Verification, flood_wait_seconds, wrap_request, wrapper_len,
+    MAX_WRAPPER_BYTES, Verification, flood_wait_seconds, set_init_connection_extra_flags, wrap_request, wrapper_len,
 };
 
 use crate::crypto::SecureRandom;

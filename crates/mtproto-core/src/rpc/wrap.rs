@@ -1,5 +1,16 @@
+use core::sync::atomic::{AtomicI32, Ordering};
+
 use crate::tl::mtproto as tlm;
 use crate::tl::{Writer, ids};
+
+/// initConnection flags the host adds to every initConnection the engine writes, for facts about the whole device
+/// (Telegram Android sets 1024 on an emulator). The bits the engine owns (0 proxy, 1 params) are never taken.
+static INIT_CONNECTION_EXTRA_FLAGS: AtomicI32 = AtomicI32::new(0);
+
+/// Sets the flags of `INIT_CONNECTION_EXTRA_FLAGS`; initConnections written afterwards carry them.
+pub fn set_init_connection_extra_flags(flags: i32) {
+    INIT_CONNECTION_EXTRA_FLAGS.store(flags & !3, Ordering::Relaxed);
+}
 
 pub const INIT_CONNECTION: u32 = 0xc1cd5ea9;
 pub const INPUT_CLIENT_PROXY: u32 = 0x75588b3f;
@@ -83,7 +94,7 @@ pub fn wrap_request(
         writer.write_u32(ids::INVOKE_WITH_LAYER);
         writer.write_i32(environment.layer);
         writer.write_u32(INIT_CONNECTION);
-        let mut flags = 0i32;
+        let mut flags = INIT_CONNECTION_EXTRA_FLAGS.load(Ordering::Relaxed);
         if environment.proxy.is_some() {
             flags |= 1;
         }
