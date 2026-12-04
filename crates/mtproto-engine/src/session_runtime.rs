@@ -921,6 +921,16 @@ impl SessionRuntime {
         silent_after.max(self.others_upload_queue)
     }
 
+    pub fn network_available(&self) -> bool {
+        self.network_available
+    }
+
+    /// Another session heard a server after the host called the network unavailable: this one stops
+    /// waiting for its probe, as it does when it hears a server itself.
+    pub fn treat_network_as_available(&mut self) {
+        self.network_available = true;
+    }
+
     pub fn set_network_available(&mut self, available: bool, now: Now, registry: &Registry) {
         if self.network_available != available {
             self.network_available = available;

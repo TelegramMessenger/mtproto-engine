@@ -5,6 +5,7 @@ mod connection;
 mod host_stream;
 mod http_link;
 mod interface;
+mod network_reports;
 mod pipe;
 mod resolver;
 mod route_hints;
@@ -57,6 +58,7 @@ struct EngineInner {
     round_robin: AtomicUsize,
     hints: Arc<route_hints::RouteHints>,
     streams: Arc<host_stream::HostStreams>,
+    reports: Arc<network_reports::NetworkReports>,
 }
 
 #[derive(Clone)]
@@ -71,6 +73,7 @@ impl Engine {
         let count = config.worker_threads.clamp(1, 16);
         let hints = Arc::new(route_hints::RouteHints::default());
         let streams = Arc::new(host_stream::HostStreams::default());
+        let reports = Arc::new(network_reports::NetworkReports::default());
         let mut inner = EngineInner {
             workers: Vec::with_capacity(count),
             next_session: AtomicU64::new(1),
@@ -78,11 +81,13 @@ impl Engine {
             round_robin: AtomicUsize::new(0),
             hints: hints.clone(),
             streams: streams.clone(),
+            reports: reports.clone(),
         };
         let uploads = Arc::new(Uploads::default());
         for index in 0..count {
             let poll = Poll::new()?;
             let waker = Arc::new(Waker::new(poll.registry(), WAKER_TOKEN)?);
+            reports.add_waker(waker.clone());
             let wake_pending = Arc::new(AtomicBool::new(false));
             let (sender, receiver) = channel();
             let worker = Worker::new(
@@ -96,6 +101,7 @@ impl Engine {
             )
             .sharing_uploads(uploads.clone())
             .sharing_route_hints(hints.clone())
+            .sharing_network_reports(reports.clone())
             .sharing_host_streams(streams.clone(), Arc::new(host_stream::WorkerSignal::new(waker.clone())));
             let thread = std::thread::Builder::new()
                 .name(if index == 0 { "mtproto-main".into() } else { format!("mtproto-worker-{index}") })
@@ -271,7 +277,8 @@ impl Engine {
     }
 
     pub fn set_network_available(&self, available: bool) {
-        self.broadcast(|| Command::SetNetworkAvailable(available));
+        let report = self.inner.reports.issue();
+        self.broadcast(|| Command::SetNetworkAvailable { available, report });
     }
 
     pub fn reset_connections(&self) {
