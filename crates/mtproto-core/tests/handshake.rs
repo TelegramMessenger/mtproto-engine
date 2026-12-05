@@ -17,7 +17,13 @@ fn run(
         public_keys: keys.unwrap_or_else(|| vec![server.public_key()]),
     };
     let (mut client, mut packet) = Handshake::start(config, NOW, &mut rng);
+    let mut previous_msg_id = 0;
     for _ in 0..20 {
+        let msg_id = mtproto_core::message::decode_plain_message(&packet).expect("client plain packet").msg_id;
+        assert_eq!(msg_id % 4, 0);
+        assert_ne!(msg_id as u64 & 0xffff_ffff, 0);
+        assert!(msg_id > previous_msg_id);
+        previous_msg_id = msg_id;
         let reply = server.handle(&packet, &mut rng).expect("server reply");
         match client.on_packet(&reply, NOW, None, &mut rng)? {
             HandshakeStep::Send(next) => packet = next,
