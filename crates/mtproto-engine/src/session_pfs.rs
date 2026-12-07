@@ -3,7 +3,7 @@ use std::sync::Arc;
 use mio::Registry;
 use mtproto_core::crypto::{OsRandom, RsaPublicKey};
 use mtproto_core::handshake::HandshakeConfig;
-use mtproto_core::rpc::{RpcEvent, flood_wait_seconds};
+use mtproto_core::rpc::{RpcEvent, flood_wait_seconds, is_sim_bind_required};
 use mtproto_core::session::Now;
 
 use super::SessionRuntime;
@@ -629,7 +629,9 @@ impl SessionRuntime {
             }
             RpcEvent::AuthTokenRequired | RpcEvent::Failed { code: 401, .. } if !main => {
                 let excluded = matches!(event, RpcEvent::Failed { message, .. }
-                    if message == "AUTH_KEY_PERM_EMPTY" || message.contains("SESSION_PASSWORD_NEEDED"));
+                    if message == "AUTH_KEY_PERM_EMPTY"
+                        || message.contains("SESSION_PASSWORD_NEEDED")
+                        || is_sim_bind_required(401, message));
                 if pfs.bound && !excluded {
                     pfs.bound = false;
                     pfs.regenerate_after_unauthorized(now);

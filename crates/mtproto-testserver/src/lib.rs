@@ -53,6 +53,8 @@ pub const TAG_TRICKLE_ONCE: u32 = 1020;
 pub const TAG_FORGED_404_ONCE: u32 = 1021;
 /// An upload part: the answer carries only the number of bytes received.
 pub const TAG_UPLOAD: u32 = 1022;
+/// Answered 401 SIM_BIND_REQUIRED every time: a session the server froze until its SIM binding is renewed.
+pub const TAG_SIM_BIND_REQUIRED: u32 = 1023;
 pub const SERVER_PING_ID: i64 = 0x5e57_9149;
 pub const LARGE_SIZE: usize = 1024 * 1024;
 pub const SERVER_SALT: i64 = 0x5a17;
@@ -1775,6 +1777,9 @@ fn process_packet(
                             }
                             TAG_UNAUTHORIZED => {
                                 outgoing.push((sp::rpc_error(message.msg_id, 401, "AUTH_KEY_UNREGISTERED"), true))
+                            }
+                            TAG_SIM_BIND_REQUIRED => {
+                                outgoing.push((sp::rpc_error(message.msg_id, 401, "SIM_BIND_REQUIRED"), true))
                             }
                             TAG_FORGED_404_ONCE if count == 1 => {
                                 outgoing.push((reply, true));

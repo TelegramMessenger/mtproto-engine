@@ -1013,6 +1013,26 @@ fn main_session_401_family_requires_authorization() {
     assert_eq!(failed_with(&events, 1), Some((401, "SESSION_PASSWORD_NEEDED".into())));
 }
 
+/// SIM binding (India): a frozen session's requests are answered 401 SIM_BIND_REQUIRED. The authorization stands, so
+/// no role may hear it as a lost one: no logout on the main session, no token transfer on a worker.
+#[test]
+fn sim_bind_required_is_an_ordinary_error_on_every_role() {
+    for role in [
+        SessionRole::Main,
+        SessionRole::Worker { requires_auth_token: true },
+        SessionRole::Worker { requires_auth_token: false },
+        SessionRole::Cdn,
+    ] {
+        let mut h = Harness::new(role, Some("h1"));
+        let events = h.single_error(role, 401, "SIM_BIND_REQUIRED");
+        assert_eq!(failed_with(&events, 1), Some((401, "SIM_BIND_REQUIRED".into())), "{role:?}");
+        assert!(
+            !events.iter().any(|e| matches!(e, RpcEvent::AuthorizationRequired { .. } | RpcEvent::AuthTokenRequired)),
+            "{role:?}: {events:?}"
+        );
+    }
+}
+
 #[test]
 fn token_workers_refresh_the_token_on_any_401_but_park_only_revocations() {
     let role = SessionRole::Worker { requires_auth_token: true };

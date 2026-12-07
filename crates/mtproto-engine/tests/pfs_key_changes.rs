@@ -165,6 +165,31 @@ fn a_call_waiting_for_the_auth_token_resumes_when_the_token_arrives_during_a_key
     }
 }
 
+/// SIM binding (India): a frozen session's calls are answered 401 SIM_BIND_REQUIRED. The temporary key is
+/// fine and the authorization stands: the worker keeps its bound key and asks for no token.
+#[test]
+fn a_worker_answered_sim_bind_required_keeps_its_temporary_key() {
+    let server = server_with(vec![random_key(PERM_SEED)]);
+    let collector = Arc::new(Collector::default());
+    let engine = engine(&collector);
+    let session = engine.create_session(pfs_setup(server.address.port(), Some(random_key(PERM_SEED)), 86_400, WORKER));
+    engine.send(session, request(1, 1));
+    assert!(collector.wait(WAIT, |events| completed(events, 1)), "call 1");
+    let binds_before = binds(&collector.events.lock().unwrap());
+    engine.send(session, request(2, TAG_SIM_BIND_REQUIRED));
+    assert!(collector.wait(WAIT, |events| finished(events, 2)), "call 2");
+    engine.send(session, request(3, 3));
+    assert!(collector.wait(WAIT, |events| completed(events, 3)), "call 3");
+    let events = collector.events.lock().unwrap().clone();
+    engine.shutdown();
+    assert_eq!(failed_with(&events, 2).as_deref(), Some("SIM_BIND_REQUIRED"));
+    assert!(
+        !events.iter().any(|(_, event)| matches!(event, EngineEvent::Rpc(RpcEvent::AuthTokenRequired))),
+        "SIM_BIND_REQUIRED asked for a token"
+    );
+    assert_eq!(binds(&events), binds_before, "SIM_BIND_REQUIRED reset the temporary key");
+}
+
 /// Same without PFS: set_auth_key(None) while a worker call waits for the token, the token arrives
 /// while the session makes its next key.
 #[test]

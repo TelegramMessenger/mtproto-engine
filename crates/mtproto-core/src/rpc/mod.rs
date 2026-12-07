@@ -942,7 +942,7 @@ impl RpcClient {
             self.park_for_temporary_key(id, now);
             return true;
         }
-        if code == 401 && !message.contains("SESSION_PASSWORD_NEEDED") {
+        if code == 401 && !message.contains("SESSION_PASSWORD_NEEDED") && !is_sim_bind_required(code, &message) {
             match self.role {
                 SessionRole::Main => {
                     self.events.push_back(RpcEvent::AuthorizationRequired { message: message.clone() })
@@ -1284,6 +1284,12 @@ fn is_server_error(code: i32) -> bool {
 fn server_error_delay(server_errors: u32) -> f64 {
     (SERVER_ERROR_RETRY_DELAY * f64::from(1u32 << server_errors.saturating_sub(1).min(3)))
         .min(SERVER_ERROR_MAX_RETRY_DELAY)
+}
+
+/// SIM binding (India): the server froze the session until the account's SIM binding is renewed. The authorization
+/// and the keys stand, so this 401 is an ordinary error: no logout, no token transfer, no temporary key reset.
+pub fn is_sim_bind_required(code: i32, message: &str) -> bool {
+    code == 401 && message == "SIM_BIND_REQUIRED"
 }
 
 fn is_local_terminal_error(message: &str) -> bool {
