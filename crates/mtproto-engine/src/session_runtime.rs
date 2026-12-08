@@ -175,6 +175,10 @@ pub struct SessionRuntime {
     timeout_fired: bool,
     reported_key_required: bool,
     network_available: bool,
+    /// `network_available` is true only because another session heard a server while the host called the network
+    /// unavailable (`treat_network_as_available`); this one has not heard one itself since. The host's own "available"
+    /// then still applies its reset (`set_network_available`).
+    network_assumed: bool,
     last_state: Option<(ConnectionState, Option<String>)>,
     /// The launch gate (launch sync time, Part 3): when the host told the session to await a lead, kept for a session
     /// core made later (the key's install, a retired core's successor) until a core's gate opened.
@@ -265,6 +269,7 @@ impl SessionRuntime {
             timeout_fired: false,
             reported_key_required: false,
             network_available: true,
+            network_assumed: false,
             last_state: None,
             lead_awaited_at: None,
             lead_first_sent: None,
@@ -572,7 +577,8 @@ impl SessionRuntime {
         match &mut self.rpc {
             Some(rpc) => {
                 if rpc.session().lead_gate() == LeadGateState::Unused {
-                    rpc.session_mut().await_lead(now);
+                    // Through the client, which marks the leads it already holds (`RpcClient::await_lead`).
+                    rpc.await_lead(now);
                     self.lead_awaited_at = Some(now);
                 }
             }
@@ -928,11 +934,21 @@ impl SessionRuntime {
     /// Another session heard a server after the host called the network unavailable: this one stops
     /// waiting for its probe, as it does when it hears a server itself.
     pub fn treat_network_as_available(&mut self) {
-        self.network_available = true;
+        if !self.network_available {
+            self.network_available = true;
+            self.network_assumed = true;
+        }
     }
 
+    /// The host's report. Its "available" resets the session (leaves the HTTP and WebSocket fallbacks, forgets the
+    /// backoff and link measurements) also when the flag was only assumed from another session's server: this
+    /// session's fallback and backoff were earned on what the host now says is a different network.
     pub fn set_network_available(&mut self, available: bool, now: Now, registry: &Registry) {
-        if self.network_available != available {
+        let assumed = std::mem::take(&mut self.network_assumed);
+        // Only assumed: another session heard a server on this very network, and what it learned there stays in the
+        // shared route hints for every session; only this session's own fallback and backoff are reset.
+        let learned_elsewhere = self.network_available == available && available && assumed;
+        if self.network_available != available || learned_elsewhere {
             self.network_available = available;
             self.forget_routes();
             if !available {
@@ -940,7 +956,7 @@ impl SessionRuntime {
                 self.close_connection(registry, now, false);
                 self.unavailable_probe_at = now.mono + UNAVAILABLE_PROBE_INTERVAL;
             } else {
-                self.reset_auto(registry, now, true);
+                self.reset_auto(registry, now, !learned_elsewhere);
                 self.reset_failures();
                 self.flaps = 0;
                 self.rejections = 0;
@@ -1944,6 +1960,7 @@ impl SessionRuntime {
     /// The server answered on the TCP connection, a handshake step or a packet under the key: TCP gets
     /// through, whatever the key turns out to be.
     fn note_server_heard(&mut self, now: Now) {
+        self.network_assumed = false;
         let learns = self.learns_route_hints();
         if let Some(connection) = &mut self.connection
             && !connection.heard_from_server
@@ -2893,6 +2910,76 @@ mod tests {
             "foreign result ignored"
         );
         assert_eq!(resolver.calls, 3);
+    }
+
+    fn offline_runtime(now: Now, registry: &Registry) -> SessionRuntime {
+        let address = DcAddress { host: "dc.example".into(), port: 443, secret: None };
+        let setup = SessionSetup::new(2, SessionRole::Main, vec![address]);
+        let mut runtime = SessionRuntime::new(SessionHandle(1), setup, Token(1), now, &mut OsRandom::new());
+        runtime.set_network_available(false, now, registry);
+        runtime.failures = 6;
+        runtime.flaps = 3;
+        runtime.rejections = 2;
+        runtime.next_attempt_at = now.mono + 60.0;
+        runtime
+    }
+
+    /// Another worker's session disproved the host's "unavailable": the flag is set, but the backoff this session
+    /// earned waiting offline stays until the host's own "available", which then resets it as from offline.
+    #[test]
+    fn the_hosts_report_resets_a_session_whose_network_was_only_assumed() {
+        let poll = mio::Poll::new().unwrap();
+        let now = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+        let mut runtime = offline_runtime(now, poll.registry());
+        runtime.treat_network_as_available();
+        assert!(runtime.network_available());
+        assert_eq!(runtime.flaps, 3, "assuming the network changes only the flag");
+
+        let later = Now { mono: now.mono + 5.0, unix: now.unix + 5.0 };
+        runtime.set_network_available(true, later, poll.registry());
+        assert_eq!((runtime.failures, runtime.flaps, runtime.rejections), (0, 0, 0));
+        assert_eq!(runtime.next_attempt_at, later.mono, "connects now, not after the offline backoff");
+
+        runtime.flaps = 4;
+        runtime.set_network_available(true, later, poll.registry());
+        assert_eq!(runtime.flaps, 4, "a repeated report changes nothing");
+    }
+
+    /// The reset of an assumed session keeps what the session that heard a server learned on this network (shared by
+    /// every session); the host's offline-to-online report, a network that may be new, still forgets it.
+    #[test]
+    fn an_assumed_sessions_reset_keeps_the_shared_route_hints() {
+        let poll = mio::Poll::new().unwrap();
+        let now = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+        let hints = Arc::new(crate::route_hints::RouteHints::default());
+        let mut runtime = offline_runtime(now, poll.registry());
+        runtime.share_route_hints(hints.clone());
+        // A sibling session on the live network: TCP was blocked, HTTP answered.
+        hints.note_http_needed_for(2, hints.generation(), now.unix);
+        assert!(hints.http_likely_for(2, now.unix));
+
+        runtime.treat_network_as_available();
+        runtime.set_network_available(true, now, poll.registry());
+        assert_eq!(runtime.flaps, 0, "the session's own state is reset");
+        assert!(hints.http_likely_for(2, now.unix), "the sibling's finding stays");
+
+        runtime.set_network_available(false, now, poll.registry());
+        runtime.set_network_available(true, now, poll.registry());
+        assert!(!hints.http_likely_for(2, now.unix), "a network back from offline may be new");
+    }
+
+    /// A session that heard a server itself while marked offline keeps what it has when the host catches up.
+    #[test]
+    fn the_hosts_report_leaves_a_session_that_heard_a_server_itself() {
+        let poll = mio::Poll::new().unwrap();
+        let now = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+        let mut runtime = offline_runtime(now, poll.registry());
+        runtime.treat_network_as_available();
+        // What a server's answer does (`note_server_heard`; on HTTP, `on_http_response`).
+        runtime.network_assumed = false;
+        runtime.set_network_available(true, now, poll.registry());
+        assert_eq!(runtime.flaps, 3);
+        assert_eq!(runtime.next_attempt_at, now.mono + 60.0);
     }
 }
 
