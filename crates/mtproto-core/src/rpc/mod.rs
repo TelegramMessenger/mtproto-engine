@@ -11,7 +11,7 @@ pub use wrap::{
 use crate::crypto::SecureRandom;
 use crate::msg_id::msg_id_time;
 use crate::session::{
-    LeadGateOpen,
+    LeadGateOpen, LeadGateState,
     BindRequest, CancelOutcome, DestroyAuthKeyOutcome, HttpWait, Now, PROTOCOL_ERROR_PREFIX, QueryId, QueryOptions,
     RESPONSE_UNPACK_FAILED, ServerSalt, Session, SessionError, SessionEvent, Transmit,
 };
@@ -390,6 +390,26 @@ impl RpcClient {
 
     pub fn session_mut(&mut self) -> &mut Session {
         &mut self.session
+    }
+
+    /// The session awaits a launch lead from now (`Session::await_lead`). The leads this client already holds are
+    /// marked, as `send` and `adopt` mark the ones that come later: otherwise a lead the host sent just before would
+    /// count as gated, and the gate would hold everything for `LEAD_WAIT` and not open at its answer. A lead that
+    /// already went out starts `LEAD_TIMEOUT` from now. Nothing unless the gate was unused.
+    pub fn await_lead(&mut self, now: Now) {
+        if self.session.lead_gate() != LeadGateState::Unused {
+            return;
+        }
+        self.session.await_lead(now);
+        let mut leads: Vec<RequestId> =
+            self.requests.iter().filter(|(_, state)| state.request.flags.lead).map(|(id, _)| *id).collect();
+        leads.sort_unstable();
+        for id in leads {
+            self.session.mark_lead(id.into());
+            if self.session.was_transmitted(id.into()) {
+                self.session.inherit_lead_first_sent(now.mono);
+            }
+        }
     }
 
     pub fn role(&self) -> SessionRole {
