@@ -102,7 +102,7 @@ impl Read for Pipe {
 impl Write for Pipe {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         match self {
-            Pipe::Socket(socket) => socket.write(bytes),
+            Pipe::Socket(socket) => accepted(socket.write(bytes)?, bytes.len()),
             Pipe::Host(pipe) => pipe.write(bytes),
         }
     }
@@ -112,5 +112,28 @@ impl Write for Pipe {
             Pipe::Socket(socket) => socket.flush(),
             Pipe::Host(pipe) => pipe.flush(),
         }
+    }
+}
+
+/// A macOS firewall that swallows a packet makes `send` return without a result: on Intel the count
+/// is then the system call's number. How much was taken is unknown, so the connection cannot go on.
+fn accepted(written: usize, offered: usize) -> io::Result<usize> {
+    if written > offered {
+        return Err(io::Error::other(format!("the socket reported {written} of {offered} bytes written")));
+    }
+    Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_socket_cannot_take_more_than_it_was_offered() {
+        assert_eq!(accepted(0, 153).unwrap(), 0);
+        assert_eq!(accepted(152, 153).unwrap(), 152);
+        assert_eq!(accepted(153, 153).unwrap(), 153);
+        assert_eq!(accepted(154, 153).unwrap_err().kind(), ErrorKind::Other);
+        assert_eq!(accepted(0x200_0085, 153).unwrap_err().kind(), ErrorKind::Other);
     }
 }
