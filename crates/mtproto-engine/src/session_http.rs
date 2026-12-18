@@ -1640,6 +1640,7 @@ impl SessionRuntime {
             }
             return match self.on_handshake_packet(&body, now, callbacks, rng) {
                 Ok(installed) => {
+                    self.network_assumed = false;
                     if installed && let Some(http) = &mut self.http {
                         http.open_failures = 0;
                         http.cut_in_a_row = 0;
@@ -1682,6 +1683,7 @@ impl SessionRuntime {
                     self.rejections = 0;
                     self.timeout_fired = false;
                 }
+                self.network_assumed = false;
                 if !self.network_available {
                     self.network_available = true;
                     self.log(

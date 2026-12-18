@@ -114,12 +114,30 @@ impl Harness {
 
     /// A connected client whose session awaits a lead from `now`.
     fn client(environment: ApiEnvironment, now: Now, rng: &mut XorShiftRandom) -> RpcClient {
+        Self::connected_client(environment, true, now, rng)
+    }
+
+    /// A harness whose client is not told to await a lead yet (`RpcClient::await_lead` later).
+    fn unawaited() -> Self {
+        let mut h = Self::new();
+        h.client = Self::connected_client(environment(), false, h.now, &mut h.rng);
+        h
+    }
+
+    fn connected_client(
+        environment: ApiEnvironment,
+        await_lead: bool,
+        now: Now,
+        rng: &mut XorShiftRandom,
+    ) -> RpcClient {
         let salts = [
             ServerSalt { salt: 5, valid_since: START - 10.0, valid_until: START + 100_000.0 },
             ServerSalt { salt: 6, valid_since: START + 100_000.0, valid_until: START + 200_000.0 },
         ];
         let mut session = Session::new(SessionConfig::default(), key(), &salts, 0.0, now, rng);
-        session.await_lead(now);
+        if await_lead {
+            session.await_lead(now);
+        }
         session.connection_opened(now);
         RpcClient::new(session, SessionRole::Main, Some(environment), None)
     }
@@ -409,6 +427,102 @@ fn a_lead_retried_after_its_round_ended_still_goes_while_the_gate_is_closed() {
     h.advance(SERVER_ERROR_RETRY_DELAY + 0.1);
     assert_eq!(h.tags(), vec![1], "the retried lead goes; the plain request still waits");
     assert_eq!(h.gate(), LeadGateState::Closed);
+}
+
+/// The msg_id an `invokeAfterMsg` at the front of `body` names.
+fn invoke_after_of(body: &[u8]) -> Option<i64> {
+    let mut reader = Reader::new(body);
+    (reader.read_u32().ok()? == ids::INVOKE_AFTER_MSG).then(|| reader.read_i64().ok()).flatten()
+}
+
+/// A lead that must go after a plain request still queued: the gate lets the dependency through, it goes first in
+/// the same packet and the lead carries its `invokeAfterMsg`; anything else still waits.
+#[test]
+fn a_leads_dependency_goes_ahead_of_it_while_the_gate_is_closed() {
+    let mut h = Harness::new();
+    h.send(1, false, None);
+    h.send(2, true, Some(1));
+    h.send(3, false, None);
+    h.advance(0.002);
+    let _ = h.client.handle_timeout(h.now);
+    let transmit = h.client.poll_transmit(h.now, &mut h.rng).expect("a packet");
+    let packet = h.server.decode(&transmit.data);
+    let calls: Vec<(i64, u32, Option<i64>)> = packet
+        .messages
+        .iter()
+        .filter_map(|message| tag_of(&message.body).map(|tag| (message.msg_id, tag, invoke_after_of(&message.body))))
+        .collect();
+    assert_eq!(calls.iter().map(|(_, tag, _)| *tag).collect::<Vec<_>>(), vec![1, 2], "the dependency, then the lead");
+    let dependency = calls[0].0;
+    assert_eq!(calls[1].2, Some(dependency), "the lead waits for its dependency on the server");
+    assert_eq!(h.tags(), Vec::<u32>::new(), "the plain request still waits");
+    h.reply(rpc_result(dependency, &bool_true()));
+    assert_eq!(h.gate(), LeadGateState::Closed, "the dependency's answer does not end the lead's round");
+    h.reply(rpc_result(calls[1].0, &bool_true()));
+    assert_eq!(h.gate(), LeadGateState::Open(LeadGateOpen::Answered));
+    assert_eq!(h.tags(), vec![3]);
+}
+
+/// The dependency and its lead went out and the connection dropped: both go again at once, rather than the lead
+/// alone being sent and parked behind a dependency the gate holds until `LEAD_TIMEOUT`.
+#[test]
+fn a_leads_dependency_is_resent_with_it_after_a_reconnect() {
+    let mut h = Harness::new();
+    h.send(1, false, None);
+    h.send(2, true, Some(1));
+    assert_eq!(h.tags(), vec![1, 2]);
+    h.client.connection_closed(h.now);
+    h.client.connection_opened(h.now);
+    let mut again = h.tags();
+    again.sort_unstable();
+    assert_eq!(again, vec![1, 2], "both again, not the lead alone");
+}
+
+/// The host sends a lead and then tells the session to await one, and the worker takes both before the next packet:
+/// the client marks the lead it holds, so it goes alone and its answer opens the gate.
+#[test]
+fn a_lead_sent_before_await_lead_still_leads() {
+    let mut h = Harness::unawaited();
+    h.send(1, false, None);
+    h.send(2, true, None);
+    h.client.await_lead(h.now);
+    let calls = h.calls();
+    assert_eq!(calls.iter().map(|(_, tag)| *tag).collect::<Vec<_>>(), vec![2], "the lead alone, without LEAD_WAIT");
+    h.reply(rpc_result(msg_of(&calls, 2), &bool_true()));
+    assert_eq!(h.gate(), LeadGateState::Open(LeadGateOpen::Answered));
+    assert_eq!(h.tags(), vec![1]);
+}
+
+/// A lead that already went out when the gate closes: its answer opens the gate, and `LEAD_TIMEOUT` counts from the
+/// close in case the answer never comes.
+#[test]
+fn a_lead_already_out_at_await_lead_opens_the_gate_at_its_answer() {
+    let mut h = Harness::unawaited();
+    h.send(2, true, None);
+    let calls = h.calls();
+    assert_eq!(calls.iter().map(|(_, tag)| *tag).collect::<Vec<_>>(), vec![2]);
+    h.client.await_lead(h.now);
+    assert_eq!(h.client.session().lead_first_sent(), Some(h.now.mono));
+    h.send(1, false, None);
+    assert_eq!(h.tags(), Vec::<u32>::new(), "the plain request waits for the lead");
+    h.reply(rpc_result(msg_of(&calls, 2), &bool_true()));
+    assert_eq!(h.gate(), LeadGateState::Open(LeadGateOpen::Answered));
+    assert_eq!(h.tags(), vec![1]);
+}
+
+/// A gate that opened stays open: a second `await_lead` changes nothing.
+#[test]
+fn await_lead_after_the_gate_opened_changes_nothing() {
+    let mut h = Harness::new();
+    h.send(2, true, None);
+    let calls = h.calls();
+    h.reply(rpc_result(msg_of(&calls, 2), &bool_true()));
+    assert_eq!(h.gate(), LeadGateState::Open(LeadGateOpen::Answered));
+    h.client.await_lead(h.now);
+    h.send(3, true, None);
+    h.send(1, false, None);
+    assert_eq!(h.gate(), LeadGateState::Open(LeadGateOpen::Answered));
+    assert_eq!(h.tags(), vec![3, 1]);
 }
 
 /// The answers the server can give a call, as the seeded schedules draw them.

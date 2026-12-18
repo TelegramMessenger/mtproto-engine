@@ -2954,10 +2954,11 @@ impl Session {
     /// transfer, and the grace cannot hide a blackholed connection.
     fn large_query_waiting(&self) -> bool {
         // Only what may go now: a large query the lead gate holds must not probe ahead of the lead.
+        let lead_passes = self.lead_passes();
         self.to_retransmit
             .iter()
             .chain(self.pending.iter())
-            .filter(|id| !self.lead_gate_closed() || !self.is_gated(**id))
+            .filter(|id| !self.lead_gate_closed() || !self.is_gated(**id, &lead_passes))
             .take(self.config.max_container_queries.max(1))
             .any(|id| self.queries.get(id).is_some_and(|query| query.body.len() >= TRANSMIT_GRACE_MIN_SIZE))
     }
@@ -3279,8 +3280,9 @@ impl Session {
 
     /// Queries are waiting to go out, fresh or again, and may.
     pub fn has_queries_to_send(&self) -> bool {
-        (!self.handover && self.pending.iter().any(|id| !self.is_gated(*id)))
-            || self.to_retransmit.iter().any(|id| !self.is_gated(*id))
+        let lead_passes = self.lead_passes();
+        (!self.handover && self.pending.iter().any(|id| !self.is_gated(*id, &lead_passes)))
+            || self.to_retransmit.iter().any(|id| !self.is_gated(*id, &lead_passes))
     }
 
     /// The launch gate (launch sync time, Part 3): from now on only the bind and the leads the host marks
@@ -3354,9 +3356,24 @@ impl Session {
         }
     }
 
-    /// A lead that may go while the gate is closed (its round ended or not).
-    fn is_lead(&self, id: QueryId) -> bool {
-        matches!(&self.lead_gate, LeadGate::Closed { admitted, .. } if admitted.contains(&id))
+    /// What may go while the gate is closed: the leads (their round ended or not) and the queries held here they must
+    /// go after (`invoke_after`, followed through the chain). Holding such a dependency would send the lead unwrapped
+    /// ahead of it, or park the lead on `MSG_WAIT` behind a query the gate keeps until `LEAD_TIMEOUT`. Empty unless the
+    /// gate is closed. Built once per pass over the queue: each lead's chain is walked once, not once per query.
+    fn lead_passes(&self) -> HashSet<QueryId> {
+        let LeadGate::Closed { admitted, .. } = &self.lead_gate else {
+            return HashSet::new();
+        };
+        let mut passes = admitted.clone();
+        for &lead in admitted {
+            let mut current = lead;
+            while let Some(next) = self.queries.get(&current).and_then(|query| query.options.invoke_after)
+                && passes.insert(next)
+            {
+                current = next;
+            }
+        }
+        passes
     }
 
     fn open_lead_gate(&mut self, how: LeadGateOpen) {
@@ -3406,7 +3423,8 @@ impl Session {
             && !self.bind_gate
             && !self.handover
             && self.salts.has_valid_salt(server_time)
-            && self.pending.iter().chain(self.to_retransmit.iter()).any(|id| self.is_lead(*id))
+            && matches!(&self.lead_gate, LeadGate::Closed { admitted, .. }
+                if self.pending.iter().chain(self.to_retransmit.iter()).any(|id| admitted.contains(id)))
     }
 
     fn note_leads_sent(&mut self, sent: &[(QueryId, usize)], now: Now) {
@@ -3489,11 +3507,30 @@ impl Session {
     /// Held back by the bind gate: everything but the bind query while the key is not bound.
     /// A query that may not go yet: before the temporary key is bound only the bind may, and nothing
     /// goes while the key is being destroyed (as in tdlib, a destroying session sends no queries).
-    fn is_gated(&self, id: QueryId) -> bool {
+    /// `lead_passes`: what the lead gate lets through, built once for the pass over the queue.
+    fn is_gated(&self, id: QueryId, lead_passes: &HashSet<QueryId>) -> bool {
         let is_bind = self.bind.as_ref().is_some_and(|(bind, _)| *bind == id);
         (self.bind_gate && !is_bind)
-            || (self.lead_gate_closed() && !is_bind && !self.is_lead(id))
+            || (self.lead_gate_closed() && !is_bind && !lead_passes.contains(&id))
             || self.is_destroying_auth_key()
+    }
+
+    /// Appends `id` to `order` after the queries of `among` it must go after, each once.
+    fn push_after_dependencies(&self, id: QueryId, among: &[QueryId], order: &mut Vec<QueryId>) {
+        let mut chain = vec![id];
+        let mut current = id;
+        while let Some(next) = self.queries.get(&current).and_then(|query| query.options.invoke_after)
+            && among.contains(&next)
+            && !chain.contains(&next)
+        {
+            chain.push(next);
+            current = next;
+        }
+        for id in chain.into_iter().rev() {
+            if !order.contains(&id) {
+                order.push(id);
+            }
+        }
     }
 
     fn in_flight_is_full(&self) -> bool {
@@ -3593,13 +3630,15 @@ impl Session {
         let packet_seq = self.packet_seq;
         let probe_first = has_salt && !self.received_on_connection && self.may_ping(now) && self.large_query_waiting();
 
+        // Sending changes what is held only by taking queries out, so one build serves the whole packet.
+        let lead_passes = self.lead_passes();
         let mut total = 0usize;
         if queries && has_salt && !probe_first && !self.to_retransmit.is_empty() {
             let epoch = self.connection_epoch;
             let mut deferred = Vec::new();
             let mut held = Vec::new();
             for id in std::mem::take(&mut self.to_retransmit) {
-                if self.is_gated(id) {
+                if self.is_gated(id, &lead_passes) {
                     held.push(id);
                     continue;
                 }
@@ -3647,16 +3686,20 @@ impl Session {
             let id = self.pending.remove(position).expect("position is valid");
             self.pending.push_front(id);
         }
-        if let LeadGate::Closed { admitted: leads, .. } = &self.lead_gate
-            && self.pending.iter().any(|id| leads.contains(id))
-        {
+        if self.lead_gate_closed() && self.pending.iter().any(|id| lead_passes.contains(id)) {
             // The session sends `pending` in order and stops at the first gated query: the leads go to the front,
-            // behind the bind, in their order.
-            let leads = leads.clone();
+            // behind the bind, in their order, each behind the queries it must go after, so a dependency still
+            // pending goes in the same packet first and the lead carries its `invokeAfterMsg`.
             let bind = self.bind.as_ref().map(|(id, _)| *id);
             let front: Vec<QueryId> = self.pending.iter().copied().filter(|id| Some(*id) == bind).collect();
-            let marked: Vec<QueryId> = self.pending.iter().copied().filter(|id| leads.contains(id)).collect();
-            self.pending.retain(|id| Some(*id) != bind && !leads.contains(id));
+            let admitted: Vec<QueryId> =
+                self.pending.iter().copied().filter(|id| Some(*id) != bind && lead_passes.contains(id)).collect();
+            let mut marked = Vec::with_capacity(admitted.len());
+            for &id in &admitted {
+                self.push_after_dependencies(id, &admitted, &mut marked);
+            }
+            let moved: HashSet<QueryId> = marked.iter().copied().collect();
+            self.pending.retain(|id| Some(*id) != bind && !moved.contains(id));
             for id in front.into_iter().chain(marked).rev() {
                 self.pending.push_front(id);
             }
@@ -3665,14 +3708,14 @@ impl Session {
             && has_salt
             && !probe_first
             && !self.handover
-            && self.to_retransmit.iter().all(|id| self.is_gated(*id))
+            && self.to_retransmit.iter().all(|id| self.is_gated(*id, &lead_passes))
         {
             let mut sent_now: HashMap<QueryId, i64> = HashMap::new();
             while let Some(&id) = self.pending.front() {
                 if query_messages.len() >= self.config.max_container_queries {
                     break;
                 }
-                if self.is_gated(id) || self.waits_for_a_slot(id) {
+                if self.is_gated(id, &lead_passes) || self.waits_for_a_slot(id) {
                     break;
                 }
                 let Some((body_len, invoke_after)) =
@@ -3872,9 +3915,10 @@ impl Session {
             .reduce(f64::min);
         self.to_resend_answer.extend(held_answers);
 
-        let pending_held =
-            self.handover || self.pending.iter().all(|id| self.is_gated(*id) || self.waits_for_a_slot(*id));
-        let retransmit_held = self.to_retransmit.iter().all(|id| self.is_gated(*id));
+        let lead_passes = self.lead_passes();
+        let pending_held = self.handover
+            || self.pending.iter().all(|id| self.is_gated(*id, &lead_passes) || self.waits_for_a_slot(*id));
+        let retransmit_held = self.to_retransmit.iter().all(|id| self.is_gated(*id, &lead_passes));
         let nothing_left = pending_held
             && self.to_ack.is_empty()
             && self.to_state_request.is_empty()
