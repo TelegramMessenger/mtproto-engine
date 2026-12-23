@@ -290,10 +290,14 @@ enables it (`network_telemetry_enabled`). `replay` turns such records back into 
   {"reproduces": true, "explanation": "network only", "seed": 9000}, …}`); an engine that did not
   reproduce the case keeps the explanation that reproduced it on another engine. An existing file is
   kept, so expectations edited by hand survive.
-- `--check` replays every saved case on each engine with that engine's explanation and seed and
-  compares: a case that reproduces where it is expected not to is a REGRESSION (exit status 1); one
-  that no longer reproduces where it is expected to is reported as fixed, or flaky. Set the engine's
-  `"reproduces"` to false once its failure is fixed, so the case guards the fix from then on.
+- `--check` replays each saved case with the selected engine's explanation and seed. It exits with
+  status 1 if a failure expected to be fixed reproduces (`REGRESSION`), or 0 if no regression occurs.
+  A failure that stops reproducing may be fixed or flaky. Once fixed, set that engine's
+  `"reproduces"` to false so the case guards the fix.
+- If `--check` cannot read a saved case, rebuild it from its records or replay a selected expectation,
+  it reports the problem and continues with the remaining cases. A failed client launch or a missing
+  or malformed telemetry dump makes the check incomplete. A valid dump may have an empty `records`
+  array. An incomplete check exits with status 2 even if another case regressed.
 
 `telegramcore-bench` also takes `TC_BENCH_TELEMETRY=0|1`, `TC_BENCH_STALLED_AFTER=SECONDS`,
 `TC_BENCH_WATCH_EVERY=N` (a power of two) and `TC_BENCH_TELEMETRY_DUMP=PATH` (the records plus

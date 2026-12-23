@@ -749,6 +749,19 @@ pub fn hypotheses(case: &ReplayCase) -> Vec<Vec<(Fault, f64)>> {
     std::iter::once(Vec::new()).chain(case.candidates.iter().cloned()).collect()
 }
 
+/// Unlike field reports, a replay dump is a single document written by the client. Only a
+/// complete dump can tell us that a failure was absent.
+fn read_telemetry_dump(path: &str) -> Result<Vec<FailureRecord>, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| format!("cannot read telemetry: {error}"))?;
+    let dump = json::parse(&text).ok_or("invalid telemetry JSON")?;
+    let records = dump.get("records").and_then(Value::as_array).ok_or("missing telemetry records")?;
+    records
+        .iter()
+        .map(FailureRecord::from_value)
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| "invalid telemetry record".to_string())
+}
+
 /// Runs one explanation of a case on one engine, with the client's telemetry on, and says whether
 /// the client recorded the case's failure.
 pub fn replay_once(
@@ -761,8 +774,11 @@ pub fn replay_once(
     let dump = std::env::temp_dir().join(format!("replay-{}-{seed}-{engine}.json", std::process::id()));
     let dump = dump.to_string_lossy().to_string();
     let _ = std::fs::remove_file(&dump);
-    let result = cluster::run(&scenario(case, faults, seed, &dump), binary, engine, seed);
-    let local = std::fs::read_to_string(&dump).map(|text| load_records(&text)).unwrap_or_default();
+    let mut result = cluster::run(&scenario(case, faults, seed, &dump), binary, engine, seed);
+    let local = read_telemetry_dump(&dump).unwrap_or_else(|error| {
+        result.error.get_or_insert(error);
+        Vec::new()
+    });
     let _ = std::fs::remove_file(&dump);
     let mut classes = BTreeMap::new();
     for record in &local {
