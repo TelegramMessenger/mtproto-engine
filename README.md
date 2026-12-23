@@ -295,8 +295,9 @@ enables it (`network_telemetry_enabled`). `replay` turns such records back into 
   A failure that stops reproducing may be fixed or flaky. Once fixed, set that engine's
   `"reproduces"` to false so the case guards the fix.
 - If `--check` cannot read a saved case, rebuild it from its records or replay a selected expectation,
-  it reports the problem and continues with the remaining cases. This includes a client that failed to
-  start. An incomplete check exits with status 2 even if another case regressed.
+  it reports the problem and continues with the remaining cases. A failed client launch or a missing
+  or malformed telemetry dump makes the check incomplete. A valid dump may have an empty `records`
+  array. An incomplete check exits with status 2 even if another case regressed.
 
 `telegramcore-bench` also takes `TC_BENCH_TELEMETRY=0|1`, `TC_BENCH_STALLED_AFTER=SECONDS`,
 `TC_BENCH_WATCH_EVERY=N` (a power of two) and `TC_BENCH_TELEMETRY_DUMP=PATH` (the records plus
