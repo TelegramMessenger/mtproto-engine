@@ -1,3 +1,9 @@
+/// Convert wait4's ru_maxrss to MiB. Linux reports KiB and macOS reports bytes.
+pub fn peak_rss_mb(max_rss: libc::c_long) -> f64 {
+    let units_per_mib = if cfg!(target_os = "linux") { 1024.0 } else { 1024.0 * 1024.0 };
+    max_rss as f64 / units_per_mib
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Latency {
     pub p50: f64,
@@ -110,6 +116,14 @@ impl ClientReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peak_rss_is_reported_in_mib() {
+        #[cfg(target_os = "linux")]
+        assert_eq!(peak_rss_mb(1536), 1.5);
+        #[cfg(target_vendor = "apple")]
+        assert_eq!(peak_rss_mb(1_572_864), 1.5);
+    }
 
     fn report(failed: usize) -> ClientReport {
         let text = format!(
