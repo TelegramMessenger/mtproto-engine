@@ -1212,17 +1212,22 @@ mod tests {
                 Err(error) => panic!("{error}"),
             }
         }
+        // A successful write can leave several MiB in the sender's kernel queue on Linux.
         let mut unsent: libc::c_int = 0;
-        let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-        unsafe {
+        #[cfg(target_os = "linux")]
+        let result = unsafe { libc::ioctl(stream.as_raw_fd(), libc::TIOCOUTQ, &raw mut unsent) };
+        #[cfg(not(target_os = "linux"))]
+        let result = unsafe {
+            let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
             libc::getsockopt(
                 stream.as_raw_fd(),
                 libc::SOL_SOCKET,
                 libc::SO_NWRITE,
                 (&mut unsent as *mut libc::c_int).cast(),
                 &mut length,
-            );
-        }
+            )
+        };
+        assert_eq!(result, 0, "could not read the send queue: {}", std::io::Error::last_os_error());
         let consumed = accepted - unsent as usize;
         assert!(consumed < 1024 * 1024, "the relay consumed {consumed} bytes of a 30 KB/s link in 0.5 s");
     }
