@@ -577,7 +577,7 @@ pub fn scenario(case: &ReplayCase, faults: &[(Fault, f64)], seed: u64, dump: &st
         profile.reset_after = None;
     }
     scenario.custom_profile = Some(profile);
-    if case.proxy && !media && !upload {
+    if case.proxy {
         scenario.proxy = Some(ProxyKind::Socks5);
         scenario.routes = vec![cluster::Route::Measured];
     }
@@ -986,12 +986,26 @@ mod tests {
 
     #[test]
     fn proxied_records_route_the_measured_link_through_the_proxy() {
-        let mut record = load_records(STALLED).remove(0);
-        record.via_proxy = true;
-        let case = cases(&[record]).remove(0);
-        let proxied = scenario(&case, &[], 1, "/tmp/x.json");
-        assert_eq!(proxied.proxy, Some(ProxyKind::Socks5));
-        assert_eq!(proxied.routes, vec![cluster::Route::Measured]);
+        for (role, method, workload) in [
+            ("main", "messages.getHistory", "tc-torture"),
+            ("media", "upload.getFile", "tc-download"),
+            ("cdn", "upload.getCdnFile", "tc-download"),
+            ("media", "upload.saveFilePart", "tc-upload"),
+            ("main", "upload.saveBigFilePart", "tc-upload"),
+        ] {
+            let mut record = load_records(STALLED).remove(0);
+            record.role = role.into();
+            record.method = method.into();
+            let direct = scenario(&cases(std::slice::from_ref(&record))[0], &[], 1, "/tmp/x.json");
+            assert_eq!(direct.proxy, None, "{method}");
+            assert!(direct.routes.is_empty(), "{method}");
+
+            record.via_proxy = true;
+            let proxied = scenario(&cases(&[record])[0], &[], 1, "/tmp/x.json");
+            assert_eq!(proxied.workload, workload, "{method}");
+            assert_eq!(proxied.proxy, Some(ProxyKind::Socks5), "{method}");
+            assert_eq!(proxied.routes, vec![cluster::Route::Measured], "{method}");
+        }
     }
 
     #[test]
