@@ -261,9 +261,12 @@ impl RouteHints {
                 if record.seen_at - now > FUTURE_TOLERANCE {
                     continue;
                 }
-                let known = state.named.get(&key).copied().unwrap_or_default();
-                if record.seen_at >= known.seen_at {
-                    state.named.insert(key, record);
+                // set_network records a visit even before a connection has answered.
+                // Keep that visit for eviction, but let saved findings fill an empty record.
+                let known = state.named.entry(key).or_default();
+                let only_visited = known.http_needed_at.is_none() && known.tcp_answered_at.is_none();
+                if only_visited || record.seen_at > known.seen_at {
+                    *known = Record { seen_at: known.seen_at.max(record.seen_at), ..record };
                 }
             }
             state.prune(now);
@@ -412,6 +415,36 @@ mod tests {
         assert!(next_run.take_change(now + 86_402.0).is_some(), "TCP answering there is a change to store");
         next_run.note_tcp_answered(now + 86_403.0);
         assert!(next_run.take_change(now + 86_403.0).is_none(), "every later TCP answer is not");
+    }
+
+    #[test]
+    fn selecting_the_network_before_loading_memory_keeps_its_hint() {
+        let then = 1_800_000_000.0;
+        let now = then + 86_400.0;
+        let previous = RouteHints::default();
+        previous.set_network(b"office", then);
+        previous.note_http_needed(then);
+        let memory = previous.export(then);
+
+        let memory_first = RouteHints::default();
+        memory_first.load(&memory, now);
+        memory_first.set_network(b"office", now);
+
+        let network_first = RouteHints::default();
+        network_first.set_network(b"office", now);
+        network_first.load(&memory, now);
+        assert!(network_first.http_likely(now));
+        assert_eq!(network_first.export(now), memory_first.export(now), "keep the latest visit");
+        assert!(network_first.take_change(now).is_none());
+        assert!(!network_first.http_likely(then + HTTP_MEMORY_LIFETIME), "the visit did not renew the hint");
+
+        for at in [then, now] {
+            let answered = RouteHints::default();
+            answered.set_network(b"office", at);
+            answered.note_tcp_answered(at);
+            answered.load(&memory, at);
+            assert!(!answered.http_likely(at), "a TCP answer takes precedence even at the same timestamp");
+        }
     }
 
     #[test]
