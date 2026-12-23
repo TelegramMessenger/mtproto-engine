@@ -7,7 +7,7 @@ use mtproto_netsim::{NetSim, Profile};
 use mtproto_testserver::{SERVER_SALT, ServerOptions, TestServer, random_key};
 
 use crate::args::{ClientArgs, hex};
-use crate::report::ClientReport;
+use crate::report::{ClientReport, peak_rss_mb};
 
 #[derive(Debug, Clone)]
 pub struct EngineBinary {
@@ -328,7 +328,7 @@ fn wait_with_usage(pid: u32) -> (f64, f64) {
         + usage.ru_utime.tv_usec as f64 * 1e-6
         + usage.ru_stime.tv_sec as f64
         + usage.ru_stime.tv_usec as f64 * 1e-6;
-    (cpu, usage.ru_maxrss as f64 / (1024.0 * 1024.0))
+    (cpu, peak_rss_mb(usage.ru_maxrss))
 }
 
 pub fn run(scenario: &Scenario, engine: &EngineBinary, seed: u64) -> RunResult {

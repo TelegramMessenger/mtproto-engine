@@ -10,7 +10,7 @@ use mtproto_testserver::chaos::{ChaosConfig, Fault};
 use mtproto_testserver::{SERVER_SALT, ServerOptions, TestServer, random_key};
 
 use crate::args::hex;
-use crate::report::ClientReport;
+use crate::report::{ClientReport, peak_rss_mb};
 
 pub const MAIN_DC: i32 = 2;
 const FILE_DC: i32 = 4;
@@ -742,7 +742,7 @@ fn wait_with_usage(pid: u32) -> (f64, f64, String) {
     } else {
         format!("exit {}", libc::WEXITSTATUS(status))
     };
-    (cpu, usage.ru_maxrss as f64 / (1024.0 * 1024.0), exit)
+    (cpu, peak_rss_mb(usage.ru_maxrss), exit)
 }
 
 /// A JSON array of numbers in the client's report line, empty when it is missing.
