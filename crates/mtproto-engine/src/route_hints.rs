@@ -261,9 +261,15 @@ impl RouteHints {
                 if record.seen_at - now > FUTURE_TOLERANCE {
                     continue;
                 }
-                let known = state.named.get(&key).copied().unwrap_or_default();
-                if record.seen_at >= known.seen_at {
-                    state.named.insert(key, record);
+                let known = state.named.entry(key).or_default();
+                // A previous run's clock may have been ahead. Keep this run's TCP answers
+                // and per-datacenter findings even when the saved visit looks more recent.
+                if known.tcp_answered_at.is_some() || !known.blocked.is_empty() {
+                    continue;
+                }
+                // Selecting the network alone records a visit, without testing the route.
+                if known.http_needed_at.is_none() || record.seen_at > known.seen_at {
+                    *known = Record { seen_at: known.seen_at.max(record.seen_at), ..record };
                 }
             }
             state.prune(now);
@@ -412,6 +418,54 @@ mod tests {
         assert!(next_run.take_change(now + 86_402.0).is_some(), "TCP answering there is a change to store");
         next_run.note_tcp_answered(now + 86_403.0);
         assert!(next_run.take_change(now + 86_403.0).is_none(), "every later TCP answer is not");
+    }
+
+    #[test]
+    fn selecting_the_network_before_loading_memory_keeps_its_hint() {
+        let then = 1_800_000_000.0;
+        let now = then + 86_400.0;
+        let previous = RouteHints::default();
+        previous.set_network(b"office", then);
+        previous.note_http_needed(then);
+        let memory = previous.export(then);
+
+        let memory_first = RouteHints::default();
+        memory_first.load(&memory, now);
+        memory_first.set_network(b"office", now);
+
+        let network_first = RouteHints::default();
+        network_first.set_network(b"office", now);
+        network_first.load(&memory, now);
+        assert!(network_first.http_likely(now));
+        assert_eq!(network_first.export(now), memory_first.export(now), "keep the latest visit");
+        assert!(network_first.take_change(now).is_none());
+        assert!(!network_first.http_likely(then + HTTP_MEMORY_LIFETIME), "the visit did not renew the hint");
+
+        for at in [then - 1.0, then, now] {
+            let answered = RouteHints::default();
+            answered.set_network(b"office", at);
+            answered.note_tcp_answered(at);
+            answered.load(&memory, at);
+            assert!(!answered.http_likely(at), "a live TCP answer takes precedence even if the clock stepped back");
+            assert!(parse(&answered.export(at)).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn late_memory_preserves_which_datacenters_answered_in_this_run() {
+        let now = 1_800_000_000.0;
+        let previous = RouteHints::default();
+        previous.set_network(b"office", now + 5.0);
+        previous.note_http_needed(now + 5.0);
+        let memory = previous.export(now + 5.0);
+
+        let live = RouteHints::default();
+        live.set_network(b"office", now);
+        live.note_http_needed_for(4, live.generation(), now);
+        live.note_tcp_answered_for(2, live.generation(), now + 1.0);
+        live.load(&memory, now + 2.0);
+        assert!(live.http_likely_for(4, now + 2.0));
+        assert!(!live.http_likely_for(2, now + 2.0));
     }
 
     #[test]
