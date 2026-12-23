@@ -56,29 +56,27 @@ impl TriageArgs {
 }
 
 /// Files under `path`: the file itself, or the `.json` and `.jsonl` files of a directory, sorted.
-fn record_files(path: &str) -> Vec<PathBuf> {
+fn record_files(path: &str) -> std::io::Result<Vec<PathBuf>> {
     let path = Path::new(path);
     if !path.is_dir() {
-        return vec![path.to_path_buf()];
+        return Ok(vec![path.to_path_buf()]);
     }
-    let mut files: Vec<PathBuf> = std::fs::read_dir(path)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|file| file.extension().is_some_and(|extension| extension == "json" || extension == "jsonl"))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let file = entry?.path();
+        if file.extension().is_some_and(|extension| extension == "json" || extension == "jsonl") {
+            files.push(file);
+        }
+    }
     files.sort();
-    files
+    Ok(files)
 }
 
 /// Every record under the given paths, each marked with its report or file.
 pub fn load_all(paths: &[String]) -> Vec<FailureRecord> {
     let mut records = Vec::new();
     for path in paths {
-        for file in record_files(path) {
+        for file in record_files(path).unwrap_or_default() {
             let source = file.display().to_string();
             if let Ok(text) = std::fs::read_to_string(&file) {
                 records.extend(replay::load_records_from(&text, &source));
@@ -205,9 +203,9 @@ fn record_case_name(record: &FailureRecord) -> String {
 
 pub fn run(args: TriageArgs) {
     if let Some(directory) = &args.check {
-        let regressions = check(directory, &args);
-        if regressions > 0 {
-            std::process::exit(1);
+        let status = check(directory, &args);
+        if status != 0 {
+            std::process::exit(status);
         }
         return;
     }
@@ -280,53 +278,85 @@ pub fn run(args: TriageArgs) {
     println!("{summary}{details}");
 }
 
-/// Replays every saved case on each engine with that engine's explanation and seed and compares
-/// with its expectations. Returns the number of regressions.
-pub fn check(directory: &str, args: &TriageArgs) -> usize {
+fn expectation(value: &Value) -> Option<(bool, &str, u64)> {
+    let Value::Bool(reproduces) = value.get("reproduces")? else {
+        return None;
+    };
+    let explanation = value.get("explanation")?.as_str()?;
+    let seed = match value.get("seed") {
+        None => 9000,
+        Some(Value::Number(n)) if n.fract() == 0.0 && (0.0..u64::MAX as f64).contains(n) => *n as u64,
+        _ => return None,
+    };
+    Some((*reproduces, explanation, seed))
+}
+
+/// Check every selected expectation. An incomplete check exits with 2, a regression with 1.
+fn check(directory: &str, args: &TriageArgs) -> i32 {
+    let files = match record_files(directory) {
+        Ok(files) => files,
+        Err(error) => {
+            eprintln!("cannot list {directory}: {error}");
+            return 2;
+        }
+    };
     let mut table = String::from("| Case | Engine | Expected | Now | Status |\n|---|---|---|---|---|\n");
-    let mut regressions = 0;
-    for file in record_files(directory) {
+    let mut incomplete = false;
+    let mut regression = false;
+    for file in files {
         let Some(value) = std::fs::read_to_string(&file).ok().and_then(|text| json::parse(text.trim())) else {
+            incomplete = true;
             table.push_str(&format!("| `{}` | | | | unreadable |\n", file.display()));
             continue;
         };
-        let name = value.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+        let name = value.get("name").and_then(Value::as_str).unwrap_or_default();
         let records = value.get("records").map(|records| replay::load_records(&records.to_json())).unwrap_or_default();
         let Some(case) = replay::cases(&records).into_iter().find(|case| case.name == name) else {
-            table.push_str(&format!("| `{name}` | | | | records no longer form this case |\n"));
+            incomplete = true;
+            table.push_str(&format!("| `{}` | | | | records no longer form this case |\n", file.display()));
             continue;
         };
-        let expectations: Vec<(String, bool, String, u64)> = match value.get("expect") {
-            Some(Value::Object(entries)) => entries
-                .iter()
-                .filter(|(engine, _)| args.engines.contains(engine))
-                .map(|(engine, expected)| {
-                    (
-                        engine.clone(),
-                        matches!(expected.get("reproduces"), Some(Value::Bool(true))),
-                        expected.get("explanation").and_then(Value::as_str).unwrap_or_default().to_string(),
-                        expected.get("seed").and_then(Value::as_f64).unwrap_or(9000.0) as u64,
-                    )
-                })
-                .collect(),
-            _ => Vec::new(),
+        let expectations = match value.get("expect") {
+            Some(Value::Object(entries)) if !entries.is_empty() => entries,
+            _ => {
+                incomplete = true;
+                table.push_str(&format!("| `{name}` | | | | missing or invalid expectations |\n"));
+                continue;
+            }
         };
-        for (engine, expected, explanation, seed) in expectations {
+        for (engine, saved) in expectations {
+            if !args.engines.contains(engine) {
+                continue;
+            }
+            let Some((expected, explanation, seed)) = expectation(saved) else {
+                incomplete = true;
+                table.push_str(&format!("| `{name}` | {engine} | | | invalid expectation |\n"));
+                continue;
+            };
             let Some(faults) =
                 replay::hypotheses(&case).into_iter().find(|faults| replay::faults_label(faults) == explanation)
             else {
+                incomplete = true;
                 table.push_str(&format!(
                     "| `{name}` | {engine} | | | explanation `{explanation}` no longer offered |\n"
                 ));
                 continue;
             };
-            let row = replay::replay_once(&case, &faults, &engine, seed, &args.binary);
+            let row = replay::replay_once(&case, &faults, engine, seed, &args.binary);
+            // Telemetry can confirm a stall even if the client stopped before writing its report.
+            if !row.reproduced
+                && let Some(error) = &row.result.error
+            {
+                incomplete = true;
+                table.push_str(&format!("| `{name}` | {engine} | | | replay failed: {error} |\n"));
+                continue;
+            }
             let status = match (expected, row.reproduced) {
                 (true, true) => "still reproduces",
                 (false, false) => "ok",
                 (true, false) => "no longer reproduces: fixed, or flaky",
                 (false, true) => {
-                    regressions += 1;
+                    regression = true;
                     "REGRESSION"
                 }
             };
@@ -338,7 +368,7 @@ pub fn check(directory: &str, args: &TriageArgs) -> usize {
         }
     }
     println!("{table}");
-    regressions
+    if incomplete { 2 } else { i32::from(regression) }
 }
 
 #[cfg(test)]
