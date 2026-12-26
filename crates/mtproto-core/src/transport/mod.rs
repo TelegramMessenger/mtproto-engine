@@ -24,8 +24,8 @@ pub use proxy_secret::{MAX_DOMAIN_LENGTH, ProxySecret, ProxySecretError};
 pub use socks5::{Socks5Auth, Socks5Error, Socks5Handshake, Socks5Progress, Socks5Target};
 pub use stream::{TransportConfig, TransportStream};
 pub use tls::{
-    MAX_TLS_PACKET_LENGTH, MIN_CLIENT_HELLO_LEN, TlsHelloError, TlsRecordReader, TlsRecordWriter, client_hello,
-    verify_server_hello,
+    HelloProfile, MAX_TLS_PACKET_LENGTH, MIN_CLIENT_HELLO_LEN, TlsHelloError, TlsRecordReader, TlsRecordWriter,
+    client_hello, verify_server_hello,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use tls::{server_hello_for_tests, verify_client_hello_for_tests};

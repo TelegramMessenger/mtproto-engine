@@ -9,7 +9,7 @@ use crate::crypto::SecureRandom;
 
 pub const MAX_TLS_PACKET_LENGTH: usize = 2878;
 pub const MIN_CLIENT_HELLO_LEN: usize = 513;
-const GREASE_SIZE: usize = 8;
+const GREASE_SIZE: usize = 10;
 const ML_KEM_POLYNOMIAL_LEN: usize = 1152;
 const ML_KEM_PUBLIC_KEY_LEN: usize = ML_KEM_POLYNOMIAL_LEN + 32;
 const ML_KEM_Q: u32 = 3329;
@@ -26,6 +26,29 @@ pub enum TlsHelloError {
     Template,
 }
 
+/// The browser whose ClientHello fake TLS repeats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelloProfile {
+    /// Safari on iOS and macOS.
+    Safari,
+    /// Chrome on Android.
+    Chrome,
+}
+
+impl HelloProfile {
+    /// The browser usual for the platform the engine runs on, so that the hello does not stand out there.
+    pub const fn for_platform() -> Self {
+        if cfg!(target_os = "android") { Self::Chrome } else { Self::Safari }
+    }
+
+    const fn template(self) -> &'static [Op] {
+        match self {
+            Self::Safari => SAFARI_HELLO,
+            Self::Chrome => CHROME_HELLO,
+        }
+    }
+}
+
 enum Op {
     Str(&'static [u8]),
     Random(usize),
@@ -37,6 +60,7 @@ enum Op {
     BeginScope,
     EndScope,
     Choice(&'static [&'static [Op]]),
+    Permutation(&'static [&'static [Op]]),
 }
 
 const CIPHERS_SHORT: &[Op] = &[
@@ -97,6 +121,101 @@ const SAFARI_HELLO: &[Op] = &[
     Op::Str(b"\x00\x2d\x00\x02\x01\x01\x00\x2b\x00\x07\x06"),
     Op::Grease(6),
     Op::Str(b"\x03\x04\x03\x03\x00\x1b\x00\x03\x02\x00\x01"),
+    Op::Grease(3),
+    Op::Str(b"\x00\x01\x00"),
+    Op::EndScope,
+    Op::EndScope,
+    Op::EndScope,
+];
+
+const CHROME_CIPHERS: &[u8] = b"\x13\x01\x13\x02\x13\x03\xc0\x2b\xc0\x2f\xc0\x2c\xc0\x30\xcc\xa9\xcc\xa8\xc0\x13\xc0\x14\x00\x9c\x00\x9d\x00\x2f\x00\x35";
+
+const CHROME_ECH_PAYLOAD: &[&[Op]] = &[&[Op::Random(144)], &[Op::Random(176)], &[Op::Random(208)], &[Op::Random(240)]];
+
+/// Every extension Chrome permutes: all but the GREASE ones, which stay first and last. The trust anchors (`0xca34`)
+/// are the identifiers of the Chrome Root Store the build ships, in its order.
+const CHROME_EXTENSIONS: &[&[Op]] = &[
+    &[
+        Op::Str(b"\x00\x00"),
+        Op::BeginScope,
+        Op::BeginScope,
+        Op::Str(b"\x00"),
+        Op::BeginScope,
+        Op::Domain,
+        Op::EndScope,
+        Op::EndScope,
+        Op::EndScope,
+    ],
+    &[Op::Str(b"\x00\x05\x00\x05\x01\x00\x00\x00\x00")],
+    &[Op::Str(b"\x00\x0a\x00\x0c\x00\x0a"), Op::Grease(4), Op::Str(b"\x11\xec\x00\x1d\x00\x17\x00\x18")],
+    &[Op::Str(b"\x00\x0b\x00\x02\x01\x00")],
+    &[
+        Op::Str(b"\x00\x0d\x00\x1a\x00\x18"),
+        Op::Grease(8),
+        Op::Str(b"\x09\x04\x09\x05\x09\x06\x04\x03\x08\x04\x04\x01\x05\x03\x08\x05\x05\x01\x08\x06\x06\x01"),
+    ],
+    ALPN_H2_HTTP1,
+    &[Op::Str(b"\x00\x12\x00\x00")],
+    &[Op::Str(b"\x00\x17\x00\x00")],
+    &[Op::Str(b"\x00\x1b\x00\x03\x02\x00\x02")],
+    &[Op::Str(b"\x00\x23\x00\x00")],
+    &[Op::Str(b"\x00\x2b\x00\x07\x06"), Op::Grease(6), Op::Str(b"\x03\x04\x03\x03")],
+    &[Op::Str(b"\x00\x2d\x00\x02\x01\x01")],
+    &[
+        Op::Str(b"\x00\x33\x04\xef\x04\xed"),
+        Op::Grease(4),
+        Op::Str(b"\x00\x01\x00\x11\xec\x04\xc0"),
+        Op::MlKemKey,
+        Op::Key,
+        Op::Str(b"\x00\x1d\x00\x20"),
+        Op::Key,
+    ],
+    &[Op::Str(b"\x44\xcd\x00\x05\x00\x03\x02\x68\x32")],
+    &[
+        Op::Str(b"\xca\x34\x00\xba\x00\xb8"),
+        Op::Str(b"\x05\x82\xdf\x13\x02\x01\x05\x82\xdf\x13\x02\x06\x05\x82\xdf\x13\x02\x0d\x05\x82\xdf\x13\x02\x0e"),
+        Op::Str(b"\x05\x82\xdf\x13\x02\x0f\x05\x82\xdf\x13\x02\x12\x05\x82\xdf\x13\x02\x13\x05\x82\xdf\x13\x02\x14"),
+        Op::Str(b"\x08\x83\x9a\x64\x8c\x9b\x2d\x01\x07\x08\x83\x9a\x64\x8c\x9b\x2d\x01\x08"),
+        Op::Str(b"\x08\x83\x9a\x64\x8c\x9b\x2d\x01\x09\x08\x83\x9a\x64\x8c\x9b\x2d\x01\x0a"),
+        Op::Str(b"\x08\x83\x9a\x64\x8c\x9b\x2d\x01\x0b\x08\x83\x9a\x64\x8c\x9b\x2d\x01\x0c"),
+        Op::Str(b"\x08\x83\x9a\x64\x8c\x9b\x2d\x01\x0d\x08\x83\x9a\x64\x8c\x9b\x2d\x01\x12"),
+        Op::Str(b"\x08\x83\x9a\x64\x8c\x9b\x2d\x01\x13\x04\xd6\x79\x09\x01\x04\xd6\x79\x09\x04\x04\xd6\x79\x09\x05"),
+        Op::Str(b"\x04\xd6\x79\x09\x06\x04\xd6\x79\x09\x07\x04\xd6\x79\x09\x08\x04\xd6\x79\x09\x0a"),
+        Op::Str(b"\x04\xd6\x79\x09\x0b\x04\xd6\x79\x09\x0c\x04\xd6\x79\x09\x0d\x04\xd6\x79\x09\x0f"),
+    ],
+    &[
+        Op::Str(b"\xfe\x0d"),
+        Op::BeginScope,
+        Op::Str(b"\x00\x00\x01\x00\x01"),
+        Op::Random(1),
+        Op::Str(b"\x00\x20"),
+        Op::Key,
+        Op::BeginScope,
+        Op::Choice(CHROME_ECH_PAYLOAD),
+        Op::EndScope,
+        Op::EndScope,
+    ],
+    &[Op::Str(b"\xff\x01\x00\x01\x00")],
+];
+
+/// Chrome 159 for Android (the desktop builds send the same) on a device with hardware AES.
+const CHROME_HELLO: &[Op] = &[
+    Op::Str(b"\x16\x03\x01"),
+    Op::BeginScope,
+    Op::Str(b"\x01\x00"),
+    Op::BeginScope,
+    Op::Str(b"\x03\x03"),
+    Op::Zero(32),
+    Op::Str(b"\x20"),
+    Op::Random(32),
+    Op::Str(b"\x00\x20"),
+    Op::Grease(0),
+    Op::Str(CHROME_CIPHERS),
+    Op::Str(b"\x01\x00"),
+    Op::BeginScope,
+    Op::Grease(2),
+    Op::Str(b"\x00\x00"),
+    Op::Permutation(CHROME_EXTENSIONS),
     Op::Grease(3),
     Op::Str(b"\x00\x01\x00"),
     Op::EndScope,
@@ -215,17 +334,32 @@ impl<R: SecureRandom> HelloBuilder<'_, R> {
                     self.execute(alternatives[index]);
                     debug_assert_eq!(self.scopes.len(), depth);
                 }
+                Op::Permutation(parts) => {
+                    let mut order: Vec<&[Op]> = parts.to_vec();
+                    for last in (1..order.len()).rev() {
+                        order.swap(last, (self.rng.next_u64() % (last as u64 + 1)) as usize);
+                    }
+                    for part in order {
+                        self.execute(part);
+                    }
+                }
             }
         }
     }
 }
 
-pub fn client_hello(domain: &[u8], secret: &[u8; 16], unix_time: i32, rng: &mut impl SecureRandom) -> Vec<u8> {
+pub fn client_hello(
+    profile: HelloProfile,
+    domain: &[u8],
+    secret: &[u8; 16],
+    unix_time: i32,
+    rng: &mut impl SecureRandom,
+) -> Vec<u8> {
     let domain = &domain[..domain.len().min(MAX_DOMAIN_LENGTH)];
     let greases = grease(rng);
     let mut builder =
-        HelloBuilder { data: Vec::with_capacity(1600 + domain.len()), scopes: Vec::new(), greases, domain, rng };
-    builder.execute(SAFARI_HELLO);
+        HelloBuilder { data: Vec::with_capacity(2048 + domain.len()), scopes: Vec::new(), greases, domain, rng };
+    builder.execute(profile.template());
     debug_assert!(builder.scopes.is_empty());
     let mut data = builder.data;
     debug_assert!(data.len() >= MIN_CLIENT_HELLO_LEN);
@@ -427,10 +561,10 @@ mod tests {
     }
 
     #[test]
-    fn hello_is_well_formed_and_chrome_shaped() {
+    fn safari_hello_is_well_formed() {
         for seed in 0..64 {
             let mut rng = XorShiftRandom::new(seed);
-            let hello = client_hello(b"www.google.com", &[3u8; 16], 1_700_000_000, &mut rng);
+            let hello = client_hello(HelloProfile::Safari, b"www.google.com", &[3u8; 16], 1_700_000_000, &mut rng);
             assert!(hello.len() >= MIN_CLIENT_HELLO_LEN);
             let parsed = parse_hello(&hello);
             assert!(parsed.ciphers.len() == 14 || parsed.ciphers.len() == 21);
@@ -494,13 +628,145 @@ mod tests {
         }
     }
 
+    fn chrome_hello(seed: u64) -> (Vec<u8>, ParsedHello) {
+        let mut rng = XorShiftRandom::new(seed);
+        let hello = client_hello(HelloProfile::Chrome, b"www.google.com", &[3u8; 16], 1_700_000_000, &mut rng);
+        let parsed = parse_hello(&hello);
+        (hello, parsed)
+    }
+
+    fn take_grease(data: &mut Vec<u8>, at: usize) -> u16 {
+        let value = u16::from_be_bytes([data[at], data[at + 1]]);
+        assert!(is_grease(value), "{value:#06x} at {at}");
+        data.drain(at..at + 2);
+        value
+    }
+
     #[test]
-    fn hello_choices_cover_every_alternative() {
+    fn chrome_hello_is_well_formed() {
+        for seed in 1..65 {
+            let (hello, parsed) = chrome_hello(seed);
+            assert!(is_grease(parsed.ciphers[0]));
+            assert_eq!(
+                parsed.ciphers[1..],
+                [
+                    0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014, 0x009c,
+                    0x009d, 0x002f, 0x0035
+                ]
+            );
+
+            let (first, middle) = parsed.extensions.split_first().unwrap();
+            let (last, middle) = middle.split_last().unwrap();
+            assert!(is_grease(first.0) && is_grease(last.0));
+            assert_ne!(first.0, last.0);
+            assert!(first.1.is_empty());
+            assert_eq!(last.1, [0]);
+
+            let mut kinds: Vec<u16> = middle.iter().map(|(kind, _)| *kind).collect();
+            kinds.sort_unstable();
+            assert_eq!(
+                kinds,
+                [
+                    0x0000, 0x0005, 0x000a, 0x000b, 0x000d, 0x0010, 0x0012, 0x0017, 0x001b, 0x0023, 0x002b, 0x002d,
+                    0x0033, 0x44cd, 0xca34, 0xfe0d, 0xff01
+                ]
+            );
+            let extension = |kind: u16| middle.iter().find(|(k, _)| *k == kind).unwrap().1.clone();
+
+            assert_eq!(extension(0x0000), b"\x00\x11\x00\x00\x0ewww.google.com");
+            assert_eq!(extension(0x0005), b"\x01\x00\x00\x00\x00");
+            assert_eq!(extension(0x000b), b"\x01\x00");
+            assert_eq!(extension(0x0010), b"\x00\x0c\x02h2\x08http/1.1");
+            assert_eq!(extension(0x001b), b"\x02\x00\x02");
+            assert_eq!(extension(0x002d), b"\x01\x01");
+            assert_eq!(extension(0x44cd), b"\x00\x03\x02h2");
+            assert_eq!(extension(0xff01), b"\x00");
+            for empty in [0x0012, 0x0017, 0x0023] {
+                assert!(extension(empty).is_empty(), "{empty:#06x}");
+            }
+
+            let mut groups = extension(0x000a);
+            let group_grease = take_grease(&mut groups, 2);
+            assert_eq!(groups, b"\x00\x0a\x11\xec\x00\x1d\x00\x17\x00\x18");
+
+            let mut signatures = extension(0x000d);
+            take_grease(&mut signatures, 2);
+            assert_eq!(
+                signatures,
+                b"\x00\x18\x09\x04\x09\x05\x09\x06\x04\x03\x08\x04\x04\x01\x05\x03\x08\x05\x05\x01\x08\x06\x06\x01"
+            );
+
+            let mut versions = extension(0x002b);
+            take_grease(&mut versions, 1);
+            assert_eq!(versions, b"\x06\x03\x04\x03\x03");
+
+            let mut shares = extension(0x0033);
+            assert_eq!(shares.len(), 1263);
+            assert_eq!(take_grease(&mut shares, 2), group_grease);
+            assert_eq!(shares[..9], *b"\x04\xed\x00\x01\x00\x11\xec\x04\xc0");
+            let (hybrid, classic) = shares[9..].split_at(ML_KEM_PUBLIC_KEY_LEN + 32);
+            assert_eq!(classic[..4], *b"\x00\x1d\x00\x20");
+            assert_eq!(classic.len(), 4 + 32);
+            assert_ne!(hybrid[ML_KEM_PUBLIC_KEY_LEN..], classic[4..]);
+
+            let anchors = extension(0xca34);
+            let mut at = 0;
+            let list = read_block(&anchors, &mut at);
+            assert_eq!(at, anchors.len());
+            let mut identifiers = Vec::new();
+            let mut at = 0;
+            while at < list.len() {
+                let length = usize::from(list[at]);
+                identifiers.push(&list[at + 1..at + 1 + length]);
+                at += 1 + length;
+            }
+            assert_eq!(identifiers.len(), 28);
+            assert!(identifiers.is_sorted_by(|a, b| a < b));
+
+            let ech = extension(0xfe0d);
+            assert_eq!(ech[..5], *b"\x00\x00\x01\x00\x01");
+            let mut at = 6;
+            assert_eq!(read_block(&ech, &mut at).len(), 32);
+            let payload = read_block(&ech, &mut at).len();
+            assert_eq!(at, ech.len());
+            assert!([144, 176, 208, 240].contains(&payload), "{payload}");
+            assert_eq!(hello.len(), 1778 + payload);
+        }
+    }
+
+    #[test]
+    fn chrome_extensions_are_permuted_and_ech_sizes_vary() {
+        let mut orders = std::collections::HashSet::new();
+        let mut places = std::collections::HashMap::<u16, std::collections::HashSet<usize>>::new();
+        let mut lengths = std::collections::HashSet::new();
+        for seed in 1..=1000 {
+            let (hello, parsed) = chrome_hello(seed);
+            let kinds: Vec<u16> = parsed.extensions[1..18].iter().map(|(kind, _)| *kind).collect();
+            for (place, kind) in kinds.iter().enumerate() {
+                places.entry(*kind).or_default().insert(place);
+            }
+            orders.insert(kinds);
+            lengths.insert(hello.len());
+        }
+        assert!(orders.len() > 990, "{}", orders.len());
+        assert_eq!(places.len(), 17);
+        assert!(places.values().all(|seen| seen.len() == 17), "every extension takes every place");
+        assert_eq!(lengths.len(), 4);
+    }
+
+    #[test]
+    fn the_platform_picks_the_profile() {
+        let expected = if cfg!(target_os = "android") { HelloProfile::Chrome } else { HelloProfile::Safari };
+        assert_eq!(HelloProfile::for_platform(), expected);
+    }
+
+    #[test]
+    fn safari_choices_cover_every_alternative() {
         let mut cipher_lengths = std::collections::HashSet::new();
         let mut alpn_lengths = std::collections::HashSet::new();
         for seed in 0..64 {
             let mut rng = XorShiftRandom::new(1000 + seed);
-            let parsed = parse_hello(&client_hello(b"a.b", &[1u8; 16], 0, &mut rng));
+            let parsed = parse_hello(&client_hello(HelloProfile::Safari, b"a.b", &[1u8; 16], 0, &mut rng));
             cipher_lengths.insert(parsed.ciphers.len());
             alpn_lengths.insert(parsed.extensions.iter().find(|(k, _)| *k == 0x0010).unwrap().1.len());
         }
@@ -512,24 +778,28 @@ mod tests {
     fn hello_hmac_encodes_time() {
         let mut rng = XorShiftRandom::new(2);
         let secret = [9u8; 16];
-        let hello = client_hello(b"example.org", &secret, 1_234_567, &mut rng);
-        assert_eq!(verify_client_hello_for_tests(&hello, &secret), Some(1_234_567));
-        assert_eq!(verify_client_hello_for_tests(&hello, &[8u8; 16]), None);
-        let mut tampered = hello.clone();
-        tampered[200] ^= 1;
-        assert_eq!(verify_client_hello_for_tests(&tampered, &secret), None);
+        for profile in [HelloProfile::Safari, HelloProfile::Chrome] {
+            let hello = client_hello(profile, b"example.org", &secret, 1_234_567, &mut rng);
+            assert_eq!(verify_client_hello_for_tests(&hello, &secret), Some(1_234_567));
+            assert_eq!(verify_client_hello_for_tests(&hello, &[8u8; 16]), None);
+            let mut tampered = hello.clone();
+            tampered[200] ^= 1;
+            assert_eq!(verify_client_hello_for_tests(&tampered, &secret), None);
+        }
     }
 
     #[test]
     fn long_and_empty_domains_stay_well_formed() {
         let mut rng = XorShiftRandom::new(3);
         let domain = vec![b'a'; 400];
-        let parsed = parse_hello(&client_hello(&domain, &[1u8; 16], 0, &mut rng));
-        let sni = &parsed.extensions.iter().find(|(k, _)| *k == 0).unwrap().1;
-        assert_eq!(sni.len(), 5 + MAX_DOMAIN_LENGTH);
-        let hello = client_hello(b"", &[1u8; 16], 0, &mut rng);
-        assert!(hello.len() >= MIN_CLIENT_HELLO_LEN);
-        parse_hello(&hello);
+        for profile in [HelloProfile::Safari, HelloProfile::Chrome] {
+            let parsed = parse_hello(&client_hello(profile, &domain, &[1u8; 16], 0, &mut rng));
+            let sni = &parsed.extensions.iter().find(|(k, _)| *k == 0).unwrap().1;
+            assert_eq!(sni.len(), 5 + MAX_DOMAIN_LENGTH);
+            let hello = client_hello(profile, b"", &[1u8; 16], 0, &mut rng);
+            assert!(hello.len() >= MIN_CLIENT_HELLO_LEN);
+            parse_hello(&hello);
+        }
     }
 
     #[test]
@@ -562,26 +832,28 @@ mod tests {
     fn server_hello_roundtrip() {
         let mut rng = XorShiftRandom::new(6);
         let secret = [5u8; 16];
-        let hello = client_hello(b"cdn.example", &secret, 99, &mut rng);
-        let response = server_hello_for_tests(&hello, &secret, &mut rng);
-        let random: [u8; 32] = hello[11..43].try_into().unwrap();
-        let mut buffer = InputBuffer::new();
-        for (index, byte) in response.iter().enumerate() {
-            buffer.extend(&[*byte]);
-            let done = verify_server_hello(&mut buffer, &random, &secret).unwrap();
-            assert_eq!(done, index == response.len() - 1);
+        for profile in [HelloProfile::Safari, HelloProfile::Chrome] {
+            let hello = client_hello(profile, b"cdn.example", &secret, 99, &mut rng);
+            let response = server_hello_for_tests(&hello, &secret, &mut rng);
+            let random: [u8; 32] = hello[11..43].try_into().unwrap();
+            let mut buffer = InputBuffer::new();
+            for (index, byte) in response.iter().enumerate() {
+                buffer.extend(&[*byte]);
+                let done = verify_server_hello(&mut buffer, &random, &secret).unwrap();
+                assert_eq!(done, index == response.len() - 1);
+            }
+            assert!(buffer.is_empty());
+
+            let mut tampered = response.clone();
+            tampered[60] ^= 1;
+            let mut buffer = InputBuffer::new();
+            buffer.extend(&tampered);
+            assert_eq!(verify_server_hello(&mut buffer, &random, &secret), Err(TlsHelloError::HashMismatch));
+
+            let mut buffer = InputBuffer::new();
+            buffer.extend(b"\x15\x03\x03\x00\x02ab");
+            assert_eq!(verify_server_hello(&mut buffer, &random, &secret), Err(TlsHelloError::InvalidPrefix));
         }
-        assert!(buffer.is_empty());
-
-        let mut tampered = response.clone();
-        tampered[60] ^= 1;
-        let mut buffer = InputBuffer::new();
-        buffer.extend(&tampered);
-        assert_eq!(verify_server_hello(&mut buffer, &random, &secret), Err(TlsHelloError::HashMismatch));
-
-        let mut buffer = InputBuffer::new();
-        buffer.extend(b"\x15\x03\x03\x00\x02ab");
-        assert_eq!(verify_server_hello(&mut buffer, &random, &secret), Err(TlsHelloError::InvalidPrefix));
     }
 
     #[test]

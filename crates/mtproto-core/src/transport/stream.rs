@@ -3,7 +3,7 @@ use super::buffer::InputBuffer;
 use super::codec::{FrameDecoder, Framing, Incoming, MAX_INBOUND_FRAME_LEN, encode_frame};
 use super::obfuscation::obfuscated_init;
 use super::proxy_secret::ProxySecret;
-use super::tls::{TlsRecordReader, TlsRecordWriter, client_hello, verify_server_hello};
+use super::tls::{HelloProfile, TlsRecordReader, TlsRecordWriter, client_hello, verify_server_hello};
 use crate::crypto::{AesCtr, SecureRandom};
 
 #[derive(Debug, Clone)]
@@ -64,7 +64,13 @@ impl TransportStream {
         let tls = if emulate_tls {
             let secret = config.secret.as_ref().expect("tls requires a secret");
             let key = secret.proxy_key();
-            let hello = client_hello(secret.domain().unwrap_or_default(), &key, config.unix_time, rng);
+            let hello = client_hello(
+                HelloProfile::for_platform(),
+                secret.domain().unwrap_or_default(),
+                &key,
+                config.unix_time,
+                rng,
+            );
             let client_random: [u8; 32] = hello[11..43].try_into().expect("32");
             outgoing.extend_from_slice(&hello);
             TlsState::WaitingForServerHello { client_random, secret: key }

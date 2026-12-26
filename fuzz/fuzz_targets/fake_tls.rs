@@ -4,8 +4,8 @@ use libfuzzer_sys::fuzz_target;
 use mtproto_cargo_fuzz::{Cursor, split_points};
 use mtproto_core::crypto::XorShiftRandom;
 use mtproto_core::transport::{
-    InputBuffer, MIN_CLIENT_HELLO_LEN, TlsRecordReader, TlsRecordWriter, client_hello, server_hello_for_tests,
-    verify_client_hello_for_tests, verify_server_hello,
+    HelloProfile, InputBuffer, MIN_CLIENT_HELLO_LEN, TlsRecordReader, TlsRecordWriter, client_hello,
+    server_hello_for_tests, verify_client_hello_for_tests, verify_server_hello,
 };
 
 fuzz_target!(|data: &[u8]| {
@@ -16,7 +16,8 @@ fuzz_target!(|data: &[u8]| {
     let domain = cursor.bytes(domain_len).to_vec();
     let unix_time = cursor.u32() as i32;
     let mut rng = XorShiftRandom::new(u64::from(cursor.u32()) | 1);
-    let hello = client_hello(&domain, &secret, unix_time, &mut rng);
+    let profile = if mode & 0x80 == 0 { HelloProfile::Safari } else { HelloProfile::Chrome };
+    let hello = client_hello(profile, &domain, &secret, unix_time, &mut rng);
     assert!(hello.len() >= MIN_CLIENT_HELLO_LEN);
     assert_eq!(usize::from(u16::from_be_bytes([hello[3], hello[4]])) + 5, hello.len(), "record covers the hello");
     assert_eq!(verify_client_hello_for_tests(&hello, &secret), Some(unix_time));

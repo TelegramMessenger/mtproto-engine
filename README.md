@@ -13,7 +13,7 @@ depends on (see `docs/research/integration.md`), and fixes the MtProtoKit defect
 
 | Crate | Role |
 |---|---|
-| `mtproto-core` | Sans-IO protocol core, `#![forbid(unsafe_code)]`: crypto (AES-IGE/CTR, MTProto 2.0/1.0 KDF, RSA_PAD, DH checks, pq factorization), TL reader/writer and service messages, transports (abridged, intermediate, padded intermediate, obfuscated2, MTProxy simple/`dd`/`ee` fake-TLS, SOCKS5), auth key handshake, the session state machine and the RPC policy layer. Deterministic: time and randomness are injected. |
+| `mtproto-core` | Sans-IO protocol core, `#![forbid(unsafe_code)]`: crypto (AES-IGE/CTR, MTProto 2.0/1.0 KDF, RSA_PAD, DH checks, pq factorization), TL reader/writer and service messages, transports (abridged, intermediate, padded intermediate, obfuscated2, MTProxy simple/`dd`/`ee` fake-TLS with Safari's ClientHello or, on Android, Chrome's, SOCKS5), auth key handshake, the session state machine and the RPC policy layer. Deterministic: time and randomness are injected. |
 | `mtproto-engine` | Runtime: a small pool of mio reactor threads that own sessions and sockets, timers, connection management (address failover, backoff, proxies, pause/resume, idle disconnect), progress and usage accounting. Thread-safe handle callable from any thread. |
 | `mtproto-ffi` | C ABI (`include/mtproto_engine.h`) and static library used by the Swift wrapper. |
 | `mtproto-testserver` | In-process fake Telegram server with fault injection; library for tests and a standalone binary. |
