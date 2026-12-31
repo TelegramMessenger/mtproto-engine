@@ -1,7 +1,7 @@
-use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use mio::{Events, Poll, Token, Waker};
@@ -59,10 +59,150 @@ pub enum Command {
     Shutdown,
 }
 
+const MAX_RESOLVER_THREADS: usize = 4;
+const MAX_PENDING_LOOKUPS: usize = 64;
+
+type LookupFn = Arc<dyn Fn(&str, u16) -> Vec<std::net::SocketAddr> + Send + Sync>;
+
+struct LookupJob {
+    host: String,
+    port: u16,
+}
+
+struct ResolverQueue {
+    pending: VecDeque<LookupJob>,
+    active: HashSet<(String, u16)>,
+    worker_count: usize,
+    busy_workers: usize,
+    shutdown: bool,
+}
+
+struct ResolverPool {
+    state: Arc<(Mutex<ResolverQueue>, Condvar)>,
+    sender: Sender<Command>,
+    waker: Arc<Waker>,
+    lookup: LookupFn,
+}
+
+impl ResolverPool {
+    fn new(sender: Sender<Command>, waker: Arc<Waker>, lookup: LookupFn) -> Self {
+        Self {
+            state: Arc::new((
+                Mutex::new(ResolverQueue {
+                    pending: VecDeque::new(),
+                    active: HashSet::new(),
+                    worker_count: 0,
+                    busy_workers: 0,
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            )),
+            sender,
+            waker,
+            lookup,
+        }
+    }
+
+    fn enqueue(&self, host: String, port: u16) -> Result<bool, ()> {
+        let key = (host.clone(), port);
+        let (lock, cvar) = &*self.state;
+        let mut queue = lock.lock().unwrap();
+        if queue.active.contains(&key) {
+            return Ok(false);
+        }
+        if queue.pending.len() >= MAX_PENDING_LOOKUPS {
+            return Err(());
+        }
+        queue.active.insert(key);
+        queue.pending.push_back(LookupJob { host, port });
+
+        let need_worker = queue.busy_workers + queue.pending.len() > queue.worker_count
+            && queue.worker_count < MAX_RESOLVER_THREADS;
+        if need_worker {
+            queue.worker_count += 1;
+            let state = Arc::clone(&self.state);
+            let sender = self.sender.clone();
+            let waker = Arc::clone(&self.waker);
+            let lookup = Arc::clone(&self.lookup);
+            if std::thread::Builder::new()
+                .name("mtproto-resolver".into())
+                .spawn(move || Self::worker_loop(state, sender, waker, lookup))
+                .is_err()
+            {
+                queue.worker_count -= 1;
+                if queue.worker_count == 0 {
+                    if let Some(job) = queue.pending.pop_back() {
+                        queue.active.remove(&(job.host, job.port));
+                    }
+                    return Err(());
+                }
+            }
+        }
+
+        cvar.notify_one();
+        Ok(true)
+    }
+
+    fn worker_loop(
+        state: Arc<(Mutex<ResolverQueue>, Condvar)>,
+        sender: Sender<Command>,
+        waker: Arc<Waker>,
+        lookup: LookupFn,
+    ) {
+        let (lock, cvar) = &*state;
+        loop {
+            let job = {
+                let mut queue = lock.lock().unwrap();
+                loop {
+                    if let Some(job) = queue.pending.pop_front() {
+                        queue.busy_workers += 1;
+                        break job;
+                    }
+                    if queue.shutdown {
+                        queue.worker_count = queue.worker_count.saturating_sub(1);
+                        return;
+                    }
+                    queue = cvar.wait(queue).unwrap();
+                }
+            };
+
+            let addresses = lookup(&job.host, job.port);
+            {
+                let mut queue = lock.lock().unwrap();
+                queue.busy_workers = queue.busy_workers.saturating_sub(1);
+                queue.active.remove(&(job.host.clone(), job.port));
+            }
+            let _ = sender.send(Command::Resolved { host: job.host, port: job.port, addresses });
+            let _ = waker.wake();
+        }
+    }
+}
+
+impl Drop for ResolverPool {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        let mut queue = lock.lock().unwrap();
+        queue.shutdown = true;
+        cvar.notify_all();
+    }
+}
+
 struct ThreadResolver {
     sender: Sender<Command>,
     waker: Arc<Waker>,
+    lookup: LookupFn,
+    pool: Option<ResolverPool>,
     in_flight: HashMap<(String, u16), (Vec<SessionHandle>, f64)>,
+}
+
+impl ThreadResolver {
+    fn new(sender: Sender<Command>, waker: Arc<Waker>) -> Self {
+        Self::with_lookup(sender, waker, Arc::new(resolve_blocking))
+    }
+
+    fn with_lookup(sender: Sender<Command>, waker: Arc<Waker>, lookup: LookupFn) -> Self {
+        Self { sender, waker, lookup, pool: None, in_flight: HashMap::new() }
+    }
 }
 
 impl Resolve for ThreadResolver {
@@ -78,19 +218,13 @@ impl Resolve for ThreadResolver {
             }
             *started_at = now;
         }
-        let sender = self.sender.clone();
-        let waker = self.waker.clone();
-        let host = host.to_string();
-        let lookup_host = host.clone();
-        let spawned = std::thread::Builder::new().name("mtproto-resolver".into()).spawn(move || {
-            let addresses = resolve_blocking(&lookup_host, port);
-            let _ = sender.send(Command::Resolved { host: lookup_host, port, addresses });
-            let _ = waker.wake();
-        });
-        if spawned.is_err() {
+        let pool = self
+            .pool
+            .get_or_insert_with(|| ResolverPool::new(self.sender.clone(), self.waker.clone(), self.lookup.clone()));
+        if pool.enqueue(host.to_string(), port).is_err() {
             return Resolution::Resolved(Vec::new());
         }
-        self.in_flight.entry((host, port)).or_insert_with(|| (vec![session], now));
+        self.in_flight.entry(key).or_insert_with(|| (vec![session], now));
         Resolution::Pending
     }
 }
@@ -132,7 +266,7 @@ impl Worker {
             poll,
             receiver,
             wake_pending,
-            resolver: ThreadResolver { sender, waker, in_flight: HashMap::new() },
+            resolver: ThreadResolver::new(sender, waker),
             sessions: HashMap::new(),
             tokens: HashMap::new(),
             next_token: TOKENS_PER_SESSION,
@@ -558,5 +692,132 @@ mod tests {
                 EngineEvent::Rpc(RpcEvent::Released { id, may_have_run: false, retry_after: 0.0 })
             ],
         );
+    }
+
+    #[test]
+    fn thread_resolver_caps_worker_threads_and_coalesces_hung_retries() {
+        let poll = Poll::new().unwrap();
+        let waker = Arc::new(Waker::new(poll.registry(), WAKER_TOKEN).unwrap());
+        let (sender, receiver) = channel();
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let active_lookups = Arc::new(Mutex::new((0usize, 0usize, 0usize))); // (current, max, total)
+        let gate_clone = Arc::clone(&gate);
+        let active_clone = Arc::clone(&active_lookups);
+        let lookup: LookupFn = Arc::new(move |_host, port| {
+            {
+                let mut counts = active_clone.lock().unwrap();
+                counts.0 += 1;
+                counts.1 = counts.1.max(counts.0);
+                counts.2 += 1;
+            }
+            let (lock, cvar) = &*gate_clone;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cvar.wait(released).unwrap();
+            }
+            {
+                let mut counts = active_clone.lock().unwrap();
+                counts.0 -= 1;
+            }
+            vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))]
+        });
+
+        let mut resolver = ThreadResolver::with_lookup(sender, waker, lookup);
+        for i in 0..10 {
+            let res = resolver.resolve(SessionHandle(i as u64 + 1), &format!("host{i}.example"), 443);
+            assert!(matches!(res, Resolution::Pending));
+        }
+        // Force a retry past RESOLVE_WAIT for an already active host; it must not enqueue a duplicate.
+        resolver.in_flight.get_mut(&("host0.example".into(), 443)).unwrap().1 -=
+            crate::session_runtime::RESOLVE_WAIT + 1.0;
+        assert!(matches!(resolver.resolve(SessionHandle(99), "host0.example", 443), Resolution::Pending));
+
+        // Wait briefly until all MAX_RESOLVER_THREADS workers are blocked in lookup.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let counts = active_lookups.lock().unwrap();
+            if counts.0 == MAX_RESOLVER_THREADS || std::time::Instant::now() >= deadline {
+                assert_eq!(counts.0, MAX_RESOLVER_THREADS);
+                assert!(counts.1 <= MAX_RESOLVER_THREADS);
+                break;
+            }
+            drop(counts);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let pool_workers = {
+            let (lock, _) = &*resolver.pool.as_ref().unwrap().state;
+            lock.lock().unwrap().worker_count
+        };
+        assert_eq!(pool_workers, MAX_RESOLVER_THREADS);
+
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+
+        let mut resolved = Vec::new();
+        let recv_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while resolved.len() < 10 && std::time::Instant::now() < recv_deadline {
+            if let Ok(Command::Resolved { host, port, addresses }) =
+                receiver.recv_timeout(Duration::from_millis(100))
+            {
+                assert_eq!(port, 443);
+                assert_eq!(addresses.len(), 1);
+                resolved.push(host);
+            }
+        }
+        assert_eq!(resolved.len(), 10);
+        let counts = active_lookups.lock().unwrap();
+        assert!(counts.1 <= MAX_RESOLVER_THREADS);
+        assert_eq!(counts.2, 10, "hung host0 retry must not trigger a duplicate lookup");
+    }
+
+    #[test]
+    fn thread_resolver_fails_fast_when_pending_queue_is_saturated() {
+        let poll = Poll::new().unwrap();
+        let waker = Arc::new(Waker::new(poll.registry(), WAKER_TOKEN).unwrap());
+        let (sender, _receiver) = channel();
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let active = Arc::new(Mutex::new(0usize));
+        let gate_clone = Arc::clone(&gate);
+        let active_clone = Arc::clone(&active);
+        let lookup: LookupFn = Arc::new(move |_host, _port| {
+            *active_clone.lock().unwrap() += 1;
+            let (lock, cvar) = &*gate_clone;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cvar.wait(released).unwrap();
+            }
+            Vec::new()
+        });
+
+        let mut resolver = ThreadResolver::with_lookup(sender, waker, lookup);
+        for i in 0..MAX_RESOLVER_THREADS {
+            assert!(matches!(
+                resolver.resolve(SessionHandle(1), &format!("busy{i}.example"), 443),
+                Resolution::Pending
+            ));
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while *active.lock().unwrap() < MAX_RESOLVER_THREADS && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for i in 0..MAX_PENDING_LOOKUPS {
+            assert!(matches!(
+                resolver.resolve(SessionHandle(1), &format!("queued{i}.example"), 443),
+                Resolution::Pending
+            ));
+        }
+
+        let saturated = resolver.resolve(SessionHandle(1), "overflow.example", 443);
+        assert!(matches!(saturated, Resolution::Resolved(addrs) if addrs.is_empty()));
+
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
     }
 }
