@@ -70,7 +70,7 @@ pub fn host_case(seed: u64) -> CaseResult {
     let mut g = Gen::new(seed);
     let mut rng = XorShiftRandom::new(seed ^ 0x4057);
     let key = AuthKey::new(core::array::from_fn(|i| (i as u8) ^ (seed as u8)));
-    let mut now = Now { mono: 100.0, unix: START };
+    let mut now = Now::new(100.0, START);
     let salts = [ServerSalt { salt: 5, valid_since: START - 10.0, valid_until: START + 100_000.0 }];
     let mut session =
         Session::new(SessionConfig::default(), key.clone(), &salts, time_difference(&mut g), now, &mut rng);

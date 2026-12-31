@@ -105,7 +105,7 @@ impl Harness {
 
     fn with_environment(environment: ApiEnvironment) -> Self {
         let mut rng = XorShiftRandom::new(9);
-        let now = Now { mono: 10.0, unix: START };
+        let now = Now::new(10.0, START);
         let client = Self::client(environment, now, &mut rng);
         let mut server = ServerPeer::new(key(), START);
         server.salt = 5;

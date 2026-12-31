@@ -47,7 +47,7 @@ struct Harness {
 impl Harness {
     fn new(environment: ApiEnvironment) -> Self {
         let mut rng = XorShiftRandom::new(9);
-        let now = Now { mono: 10.0, unix: START };
+        let now = Now::new(10.0, START);
         let salts = [ServerSalt { salt: 5, valid_since: START - 10.0, valid_until: START + 100_000.0 }];
         let mut session = Session::new(SessionConfig::default(), key(), &salts, 0.0, now, &mut rng);
         session.connection_opened(now);

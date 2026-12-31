@@ -16,7 +16,7 @@ fn key() -> AuthKey {
 
 fn events_after_error(role: SessionRole, message: &str) -> Vec<RpcEvent> {
     let mut rng = XorShiftRandom::new(5);
-    let mut now = Now { mono: 10.0, unix: START };
+    let mut now = Now::new(10.0, START);
     let salts = [ServerSalt { salt: 5, valid_since: START - 10.0, valid_until: START + 100_000.0 }];
     let mut session = Session::new(SessionConfig::default(), key(), &salts, 0.0, now, &mut rng);
     session.connection_opened(now);

@@ -19,7 +19,7 @@ impl Rig {
     fn new() -> Self {
         let salts = [ServerSalt { salt: 101, valid_since: START - 100.0, valid_until: START + 1800.0 }];
         let mut rng = XorShiftRandom::new(9);
-        let now = Now { mono: 100.0, unix: START };
+        let now = Now::new(100.0, START);
         let mut session = Session::new(SessionConfig::default(), key(), &salts, 0.0, now, &mut rng);
         session.connection_opened(now);
         let mut server = ServerPeer::new(key(), START);

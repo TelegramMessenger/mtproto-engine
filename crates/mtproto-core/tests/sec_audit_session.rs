@@ -24,7 +24,7 @@ impl Rig {
     fn new() -> Self {
         let salts = [ServerSalt { salt: 101, valid_since: START - 100.0, valid_until: START + 1800.0 }];
         let mut rng = XorShiftRandom::new(3);
-        let now = Now { mono: 100.0, unix: START };
+        let now = Now::new(100.0, START);
         let mut session = Session::new(SessionConfig::default(), key(7), &salts, 0.0, now, &mut rng);
         session.connection_opened(now);
         session.send(QueryId(1), vec![0x44, 0x33, 0x22, 0x11, 1, 0, 0, 0], QueryOptions::default(), now);

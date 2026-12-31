@@ -12,10 +12,7 @@ use mtproto_core::transport::{Framing, Incoming, TransportConfig, TransportStrea
 const PROD_KEY: &str = "-----BEGIN RSA PUBLIC KEY-----\nMIIBCgKCAQEA6LszBcC1LGzyr992NzE0ieY+BSaOW622Aa9Bd4ZHLl+TuFQ4lo4g\n5nKaMBwK/BIb9xUfg0Q29/2mgIR6Zr9krM7HjuIcCzFvDtr+L0GQjae9H0pRB2OO\n62cECs5HKhT5DZ98K33vmWiLowc621dQuwKWSQKjWf50XYFw42h21P2KXUGyp2y/\n+aEyZ+uVgLLQbRA1dEjSDZ2iGRy12Mk5gpYc397aYp438fsJoHIgJ2lgMv5h7WY9\nt6N/byY9Nw9p21Og3AoXSL2q/2IJ1WRUhebgAdGVMlV1fkuOQoEzR7EdpqtQD9Cs\n5+bfo3Nhmcyvk5ftB0WkJ9z6bNZ7yxrP8wIDAQAB\n-----END RSA PUBLIC KEY-----";
 
 fn now(start: Instant) -> Now {
-    Now {
-        mono: start.elapsed().as_secs_f64(),
-        unix: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64(),
-    }
+    Now::new(start.elapsed().as_secs_f64(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64())
 }
 
 fn read_into(socket: &mut TcpStream, stream: &mut TransportStream) -> bool {

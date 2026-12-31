@@ -43,7 +43,7 @@ impl Harness {
 
     fn with_salts(salts: Vec<ServerSalt>) -> Self {
         let mut rng = XorShiftRandom::new(5);
-        let now = Now { mono: 100.0, unix: START };
+        let now = Now::new(100.0, START);
         let mut session = Session::new(SessionConfig::default(), key(), &salts, 0.0, now, &mut rng);
         session.connection_opened(now);
         let mut server = ServerPeer::new(key(), START);
@@ -1401,6 +1401,29 @@ fn wall_clock_jumps_do_not_move_server_time() {
     h.now.unix -= 7200.0;
     let query = h.sent_one(2);
     assert!((msg_id_time(query) - h.server.server_time).abs() < 2.0);
+}
+
+#[test]
+fn device_suspend_does_not_shift_server_time() {
+    let mut h = Harness::new();
+    h.sync();
+    // Simulate 7 seconds awake and 800 seconds suspended: CLOCK_BOOTTIME and Unix wall clock
+    // advance by 807 seconds, while CLOCK_MONOTONIC advances by only 7 seconds.
+    h.now.unix += 807.0;
+    h.now.mono += 7.0;
+    h.now.suspend += 800.0;
+    h.server.server_time += 807.0;
+    h.deliver(vec![Outgoing::Content(update(5, &[0; 4]))]).unwrap();
+    let events = h.events();
+    assert_eq!(updates_of(&events), vec![5]);
+    assert!(
+        !has_forced_time_update(&events),
+        "device suspend must not trigger a wall-clock jump update: {events:?}"
+    );
+    assert!(h.session.time_difference().abs() < 1.0);
+    let query = h.sent_one(1);
+    assert!((msg_id_time(query) - h.server.server_time).abs() < 2.0);
+    assert!((h.now.unix + h.session.time_difference() - h.server.server_time).abs() < 2.0);
 }
 
 #[test]

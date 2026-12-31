@@ -2856,7 +2856,7 @@ mod tests {
 
     #[test]
     fn resolved_addresses_expire_and_are_refreshed_after_every_one_failed() {
-        let now = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+        let now = Now::new(1000.0, 1_727_000_000.0);
         let setup = SessionSetup::new(
             2,
             SessionRole::Main,
@@ -2882,7 +2882,7 @@ mod tests {
         );
         assert_eq!(resolver.calls, 2);
 
-        let later = Now { mono: now.mono + DNS_TTL + 1.0, unix: now.unix + DNS_TTL + 1.0 };
+        let later = Now { mono: now.mono + DNS_TTL + 1.0, unix: now.unix + DNS_TTL + 1.0, suspend: now.suspend};
         assert_eq!(ready_address(runtime.pick_address_at(0, &mut resolver, later)), address(4), "expired");
         assert_eq!(resolver.calls, 3);
 
