@@ -245,7 +245,7 @@ pub fn soak_case(seed: u64) -> CaseResult {
         *byte = (seed as u8).wrapping_mul(31).wrapping_add(index as u8);
     }
     let key = AuthKey::new(key_bytes);
-    let now = Now { mono: 1000.0, unix: START };
+    let now = Now::new(1000.0, START);
     let salts = [ServerSalt {
         salt: Server::salt_at(START),
         valid_since: START - SALT_PERIOD,

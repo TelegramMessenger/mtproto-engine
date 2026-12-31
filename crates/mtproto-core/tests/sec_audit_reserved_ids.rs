@@ -36,7 +36,7 @@ fn refused(events: &[RpcEvent], id: u64) -> bool {
 #[test]
 fn host_requests_in_the_bind_id_range_are_refused_and_the_bind_still_works() {
     let mut rng = XorShiftRandom::new(3);
-    let mut now = Now { mono: 10.0, unix: START };
+    let mut now = Now::new(10.0, START);
     let salts = [ServerSalt { salt: 5, valid_since: START - 10.0, valid_until: START + 100_000.0 }];
     let mut session = Session::new(SessionConfig::default(), key(3), &salts, 0.0, now, &mut rng);
     session.connection_opened(now);

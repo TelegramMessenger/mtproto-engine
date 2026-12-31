@@ -1036,7 +1036,7 @@ fn advance(g: &mut Gen, now: &mut Now, server: &mut ServerPeer) {
 fn session_case(seed: u64) -> CaseResult {
     let mut g = Gen::new(seed);
     let key = random_key(&mut g);
-    let mut now = Now { mono: 100.0, unix: START };
+    let mut now = Now::new(100.0, START);
     let salts = [ServerSalt { salt: 101, valid_since: START - 100.0, valid_until: START + 1800.0 }];
     let mut rng = XorShiftRandom::new(seed ^ 0x77);
     let mut session = Session::new(SessionConfig::default(), key.clone(), &salts, 0.0, now, &mut rng);
@@ -1141,7 +1141,7 @@ fn environment() -> ApiEnvironment {
 fn rpc_case(seed: u64) -> CaseResult {
     let mut g = Gen::new(seed);
     let key = random_key(&mut g);
-    let mut now = Now { mono: 100.0, unix: START };
+    let mut now = Now::new(100.0, START);
     let salts = [ServerSalt { salt: 5, valid_since: START - 10.0, valid_until: START + 100_000.0 }];
     let mut rng = XorShiftRandom::new(seed ^ 0x99);
     let mut session = Session::new(SessionConfig::default(), key.clone(), &salts, 0.0, now, &mut rng);

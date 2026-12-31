@@ -26,7 +26,7 @@ fn a_failed_lookup_for_a_name_no_longer_used_does_not_hold_back_the_new_route() 
     let proxy_port = listener.local_addr().unwrap().port();
     let poll = mio::Poll::new().unwrap();
     let mut rng = OsRandom::new();
-    let start = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+    let start = Now::new(1000.0, 1_727_000_000.0);
     let mut setup = SessionSetup::new(
         2,
         SessionRole::Main,
@@ -152,7 +152,7 @@ fn a_handshake_left_between_steps_by_an_offline_probe_does_not_spin() {
     let callbacks: Arc<dyn EngineCallbacks> = Arc::new(Null);
     let config = EngineConfig::default();
     let mut resolver = NoLookups;
-    let probe = Now { mono: start.mono + UNAVAILABLE_PROBE_INTERVAL, unix: start.unix + UNAVAILABLE_PROBE_INTERVAL };
+    let probe = Now { mono: start.mono + UNAVAILABLE_PROBE_INTERVAL, unix: start.unix + UNAVAILABLE_PROBE_INTERVAL, suspend: start.suspend};
     let mut answered = false;
     let real = std::time::Instant::now();
     while !answered && real.elapsed() < std::time::Duration::from_secs(5) {
@@ -181,7 +181,7 @@ fn a_handshake_left_between_steps_by_an_offline_probe_does_not_spin() {
     let mut first = None;
     let mut elapsed = 0.0;
     while elapsed < UNAVAILABLE_PROBE_INTERVAL - 1.0 {
-        let now = Now { mono: probe.mono + elapsed, unix: probe.unix + elapsed };
+        let now = Now { mono: probe.mono + elapsed, unix: probe.unix + elapsed, suspend: probe.suspend};
         runtime.drive(poll.registry(), now, &mut resolver, &config, &callbacks, &mut rng);
         if runtime.next_deadline(now, &config).is_some_and(|at| at <= now.mono) {
             immediate += 1;
@@ -216,7 +216,7 @@ fn an_adopted_websocket_keeps_the_probe_backoff_until_it_carries_the_session() {
     let poll = mio::Poll::new().unwrap();
     let registry = poll.registry();
     let mut rng = OsRandom::new();
-    let start = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+    let start = Now::new(1000.0, 1_727_000_000.0);
     let mut setup = SessionSetup::new(
         2,
         SessionRole::Main,
@@ -263,7 +263,7 @@ fn an_adopted_websocket_keeps_the_probe_backoff_until_it_carries_the_session() {
     runtime.adopt_websocket_probe(token, registry, start, &callbacks, &mut rng);
     let adopted = runtime.auto.describe(start.mono);
     assert!(adopted.contains("probe_failures 3"), "{adopted}");
-    let now = Now { mono: start.mono + 0.01, unix: start.unix + 0.01 };
+    let now = Now { mono: start.mono + 0.01, unix: start.unix + 0.01, suspend: start.suspend};
     runtime.drive(registry, now, &mut Fixed(vec![address]), &EngineConfig::default(), &callbacks, &mut rng);
     let driven = runtime.auto.describe(now.mono);
     assert!(driven.contains("on_websocket true"), "{driven}");

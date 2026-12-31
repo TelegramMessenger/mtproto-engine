@@ -83,7 +83,7 @@ fn quick_ack_tokens_are_remembered_for_the_newest_packets_only() {
 fn without_ping_delay_disconnect_a_plain_ping_goes_out() {
     let config = SessionConfig { use_ping_delay_disconnect: false, ..SessionConfig::default() };
     let mut rng = XorShiftRandom::new(5);
-    let now = Now { mono: 100.0, unix: START };
+    let now = Now::new(100.0, START);
     let salts = [ServerSalt { salt: 101, valid_since: START - 100.0, valid_until: START + 1800.0 }];
     let mut session = Session::new(config, key(), &salts, 0.0, now, &mut rng);
     session.connection_opened(now);
@@ -111,7 +111,7 @@ fn force_ack_sends_waiting_acknowledgements_at_once() {
 #[test]
 fn a_msg_id_never_has_a_zero_low_word() {
     let mut rng = SequenceRandom::new(vec![0; 4096]);
-    let now = Now { mono: 100.0, unix: START };
+    let now = Now::new(100.0, START);
     let salts = [ServerSalt { salt: 101, valid_since: START - 100.0, valid_until: START + 1800.0 }];
     let config = SessionConfig { use_ping_delay_disconnect: false, ..SessionConfig::default() };
     let mut session = Session::new(config, key(), &salts, 0.0, now, &mut rng);
@@ -180,7 +180,7 @@ mod packing {
                 ..SessionConfig::default()
             };
             let mut rng = XorShiftRandom::new(sizes.len() as u64 + 1);
-            let now = Now { mono: 100.0, unix: START };
+            let now = Now::new(100.0, START);
             let salts = [ServerSalt { salt: 101, valid_since: START - 100.0, valid_until: START + 1800.0 }];
             let mut session = Session::new(config, key(), &salts, 0.0, now, &mut rng);
             session.connection_opened(now);

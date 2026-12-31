@@ -83,7 +83,7 @@ struct Harness {
 impl Harness {
     fn new(role: SessionRole, stored_hash: Option<&str>) -> Self {
         let mut rng = XorShiftRandom::new(9);
-        let now = Now { mono: 10.0, unix: START };
+        let now = Now::new(10.0, START);
         let salts = [
             ServerSalt { salt: 5, valid_since: START - 10.0, valid_until: START + 100_000.0 },
             ServerSalt { salt: 6, valid_since: START + 100_000.0, valid_until: START + 200_000.0 },

@@ -12,7 +12,7 @@ fn key() -> AuthKey {
 fn a_rejected_container_does_not_hold_the_salt_request_for_a_minute() {
     let salts = [ServerSalt { salt: 101, valid_since: START - 100.0, valid_until: START + 1800.0 }];
     let mut rng = XorShiftRandom::new(9);
-    let mut now = Now { mono: 100.0, unix: START };
+    let mut now = Now::new(100.0, START);
     let mut session = Session::new(SessionConfig::default(), key(), &salts, 0.0, now, &mut rng);
     session.connection_opened(now);
     let mut server = ServerPeer::new(key(), START + 3600.0);

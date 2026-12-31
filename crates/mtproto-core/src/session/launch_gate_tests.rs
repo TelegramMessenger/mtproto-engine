@@ -49,7 +49,7 @@ impl Gate {
     /// A session awaiting a lead from now, connected or not.
     fn new(connected: bool, salts: Vec<ServerSalt>) -> Self {
         let mut rng = XorShiftRandom::new(7);
-        let now = Now { mono: 100.0, unix: START };
+        let now = Now::new(100.0, START);
         let mut session = Session::new(SessionConfig::default(), key(), &salts, 0.0, now, &mut rng);
         session.await_lead(now);
         if connected {
@@ -342,7 +342,7 @@ fn http_admits_the_same() {
 #[test]
 fn a_session_never_told_stays_unused() {
     let mut rng = XorShiftRandom::new(7);
-    let now = Now { mono: 100.0, unix: START };
+    let now = Now::new(100.0, START);
     let mut session = Session::new(SessionConfig::default(), key(), &valid_salts(), 0.0, now, &mut rng);
     session.connection_opened(now);
     assert_eq!(session.lead_gate(), LeadGateState::Unused);

@@ -62,7 +62,7 @@ fn failing_lookups(transport: TransportPreference, offline: bool) -> usize {
     let poll = mio::Poll::new().unwrap();
     let registry = poll.registry();
     let mut rng = OsRandom::new();
-    let start = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+    let start = Now::new(1000.0, 1_727_000_000.0);
     let mut runtime = runtime("dc.invalid", 443, transport, start, &mut rng);
     if offline {
         runtime.set_network_available(false, start, registry);
@@ -73,16 +73,16 @@ fn failing_lookups(transport: TransportPreference, offline: bool) -> usize {
     let mut delivered = 0;
     let mut elapsed = 0.0;
     while elapsed < 120.0 {
-        let now = Now { mono: start.mono + elapsed, unix: start.unix + elapsed };
+        let now = Now { mono: start.mono + elapsed, unix: start.unix + elapsed, suspend: start.suspend};
         runtime.drive(registry, now, &mut resolver, &config, &callbacks, &mut rng);
         if resolver.calls > delivered {
             delivered = resolver.calls;
-            let later = Now { mono: now.mono + 0.01, unix: now.unix + 0.01 };
+            let later = Now { mono: now.mono + 0.01, unix: now.unix + 0.01, suspend: now.suspend};
             runtime.on_resolved("dc.invalid", 443, Vec::new(), later);
         }
         elapsed += 0.01;
     }
-    runtime.shutdown(registry, Now { mono: start.mono + elapsed, unix: start.unix + elapsed });
+    runtime.shutdown(registry, Now { mono: start.mono + elapsed, unix: start.unix + elapsed, suspend: start.suspend});
     resolver.calls
 }
 
@@ -110,7 +110,7 @@ fn reaches_second_address(transport: TransportPreference, dead_first: bool) -> (
     let mut events = mio::Events::with_capacity(64);
     let mut scratch = vec![0u8; 65536];
     let mut rng = OsRandom::new();
-    let start = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+    let start = Now::new(1000.0, 1_727_000_000.0);
     let mut runtime = runtime("dc.example", 443, transport, start, &mut rng);
     let callbacks: Arc<dyn EngineCallbacks> = Arc::new(Null);
     let config = EngineConfig::default();
@@ -120,7 +120,7 @@ fn reaches_second_address(transport: TransportPreference, dead_first: bool) -> (
     let mut elapsed = 0.0;
     let mut reached = false;
     while elapsed < 120.0 && !reached {
-        let now = Now { mono: start.mono + elapsed, unix: start.unix + elapsed };
+        let now = Now { mono: start.mono + elapsed, unix: start.unix + elapsed, suspend: start.suspend};
         poll.poll(&mut events, Some(std::time::Duration::from_millis(1))).unwrap();
         for event in events.iter() {
             let readable = event.is_readable() || event.is_read_closed() || event.is_error();
@@ -140,7 +140,7 @@ fn reaches_second_address(transport: TransportPreference, dead_first: bool) -> (
         reached = live.accept().is_ok();
         elapsed += 0.05;
     }
-    runtime.shutdown(poll.registry(), Now { mono: start.mono + elapsed, unix: start.unix + elapsed });
+    runtime.shutdown(poll.registry(), Now { mono: start.mono + elapsed, unix: start.unix + elapsed, suspend: start.suspend});
     (reached, resolver.calls)
 }
 
@@ -167,7 +167,7 @@ fn an_idle_http_session_without_connections_does_not_ask_to_be_driven_at_once() 
     let mut events = mio::Events::with_capacity(64);
     let mut scratch = vec![0u8; 65536];
     let mut rng = OsRandom::new();
-    let start = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+    let start = Now::new(1000.0, 1_727_000_000.0);
     let mut setup = SessionSetup::new(
         2,
         SessionRole::Worker { requires_auth_token: false },
@@ -194,7 +194,7 @@ fn an_idle_http_session_without_connections_does_not_ask_to_be_driven_at_once() 
     let mut cancelled = false;
     let mut first_immediate = None;
     while elapsed < 180.0 {
-        let now = Now { mono: start.mono + elapsed, unix: start.unix + elapsed };
+        let now = Now { mono: start.mono + elapsed, unix: start.unix + elapsed, suspend: start.suspend};
         poll.poll(&mut events, Some(std::time::Duration::ZERO)).unwrap();
         for event in events.iter() {
             let readable = event.is_readable() || event.is_read_closed() || event.is_error();
@@ -224,7 +224,7 @@ fn an_idle_http_session_without_connections_does_not_ask_to_be_driven_at_once() 
     }
     eprintln!(
         "turns asking to be driven at once while idle without a link: {immediate} of 8000 (first at {first_immediate:?} s), wants {}",
-        runtime.wants_connection(Now { mono: start.mono + elapsed, unix: start.unix + elapsed })
+        runtime.wants_connection(Now { mono: start.mono + elapsed, unix: start.unix + elapsed, suspend: start.suspend})
     );
     assert!(immediate < 10, "{immediate} turns of 8000 asked to be driven at once, first at {first_immediate:?} s");
 }
@@ -325,7 +325,7 @@ fn an_idle_http_worker_does_not_spin_after_its_salt_changes() {
     let mut first = None;
     let mut turns = 0usize;
     while elapsed < 3700.0 {
-        let now = Now { mono: base.mono + elapsed, unix: base.unix + elapsed };
+        let now = Now { mono: base.mono + elapsed, unix: base.unix + elapsed, suspend: base.suspend};
         poll.poll(&mut events, Some(std::time::Duration::ZERO)).unwrap();
         for event in events.iter() {
             let readable = event.is_readable() || event.is_read_closed() || event.is_error();
@@ -350,7 +350,7 @@ fn an_idle_http_worker_does_not_spin_after_its_salt_changes() {
         }
         elapsed += 0.5;
     }
-    let end = Now { mono: base.mono + elapsed, unix: base.unix + elapsed };
+    let end = Now { mono: base.mono + elapsed, unix: base.unix + elapsed, suspend: base.suspend};
     eprintln!(
         "idle worker: {immediate} of {turns} turns asked to be driven at once (first {first:?} s after the call); wants {}",
         runtime.wants_connection(end)
@@ -390,7 +390,7 @@ fn a_name_does_not_go_back_to_its_dead_first_address_after_the_second_answered()
     let mut events = mio::Events::with_capacity(64);
     let mut scratch = vec![0u8; 65536];
     let mut rng = OsRandom::new();
-    let start = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+    let start = Now::new(1000.0, 1_727_000_000.0);
     let mut setup =
         SessionSetup::new(2, SessionRole::Main, vec![DcAddress { host: "dc.example".into(), port: 443, secret: None }]);
     setup.transport = TransportPreference::Tcp;
@@ -415,7 +415,7 @@ fn a_name_does_not_go_back_to_its_dead_first_address_after_the_second_answered()
     let mut second_sent_at = 0.0;
     let mut second_done_at = None;
     while elapsed < 1800.0 && second_done_at.is_none() {
-        let now = Now { mono: start.mono + elapsed, unix: start.unix + elapsed };
+        let now = Now { mono: start.mono + elapsed, unix: start.unix + elapsed, suspend: start.suspend};
         poll.poll(&mut events, Some(std::time::Duration::from_millis(1))).unwrap();
         for event in events.iter() {
             let readable = event.is_readable() || event.is_read_closed() || event.is_error();
@@ -451,7 +451,7 @@ fn a_name_does_not_go_back_to_its_dead_first_address_after_the_second_answered()
         elapsed += 0.05;
     }
     let black_after = held.len() - black_before;
-    runtime.shutdown(poll.registry(), Now { mono: start.mono + elapsed, unix: start.unix + elapsed });
+    runtime.shutdown(poll.registry(), Now { mono: start.mono + elapsed, unix: start.unix + elapsed, suspend: start.suspend});
     assert!(phase == 2, "call 1 never completed (phase {phase})");
     assert!(
         second_done_at.is_some_and(|at| at - second_sent_at < 40.0),
@@ -486,7 +486,7 @@ fn a_session_waiting_for_the_hosts_permanent_key_neither_connects_nor_spins() {
         let mut events = mio::Events::with_capacity(64);
         let mut scratch = vec![0u8; 65536];
         let mut rng = OsRandom::new();
-        let start = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+        let start = Now::new(1000.0, 1_727_000_000.0);
         let mut setup =
             SessionSetup::new(2, SessionRole::Main, vec![DcAddress { host: "127.0.0.1".into(), port, secret: None }]);
         setup.transport = transport;
@@ -517,7 +517,7 @@ fn a_session_waiting_for_the_hosts_permanent_key_neither_connects_nor_spins() {
         let mut immediate = 0usize;
         let mut accepted = 0usize;
         while elapsed < 120.0 {
-            let now = Now { mono: start.mono + elapsed, unix: start.unix + elapsed };
+            let now = Now { mono: start.mono + elapsed, unix: start.unix + elapsed, suspend: start.suspend};
             poll.poll(&mut events, Some(std::time::Duration::ZERO)).unwrap();
             for event in events.iter() {
                 let readable = event.is_readable() || event.is_read_closed() || event.is_error();
@@ -562,7 +562,7 @@ fn generate_key_with_pfs_waiting_for_the_hosts_permanent_key() {
         let mut events = mio::Events::with_capacity(64);
         let mut scratch = vec![0u8; 65536];
         let mut rng = OsRandom::new();
-        let start = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+        let start = Now::new(1000.0, 1_727_000_000.0);
         let mut setup =
             SessionSetup::new(2, SessionRole::Main, vec![DcAddress { host: "127.0.0.1".into(), port, secret: None }]);
         setup.transport = transport;
@@ -597,7 +597,7 @@ fn generate_key_with_pfs_waiting_for_the_hosts_permanent_key() {
         let mut immediate = 0usize;
         let mut accepted = 0usize;
         while elapsed < 120.0 {
-            let now = Now { mono: start.mono + elapsed, unix: start.unix + elapsed };
+            let now = Now { mono: start.mono + elapsed, unix: start.unix + elapsed, suspend: start.suspend};
             poll.poll(&mut events, Some(std::time::Duration::ZERO)).unwrap();
             for event in events.iter() {
                 let readable = event.is_readable() || event.is_read_closed() || event.is_error();
@@ -752,7 +752,7 @@ fn a_new_route_starts_the_handshake_backoff_over() {
     let poll = mio::Poll::new().unwrap();
     let registry = poll.registry();
     let mut rng = OsRandom::new();
-    let now = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+    let now = Now::new(1000.0, 1_727_000_000.0);
     let mut runtime = runtime("127.0.0.1", 1, TransportPreference::Tcp, now, &mut rng);
     for _ in 0..8 {
         runtime.note_handshake_failure(now);
@@ -771,14 +771,14 @@ fn an_unpaused_http_session_does_not_keep_its_handshake_hold() {
     let poll = mio::Poll::new().unwrap();
     let registry = poll.registry();
     let mut rng = OsRandom::new();
-    let now = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+    let now = Now::new(1000.0, 1_727_000_000.0);
     let mut runtime = runtime("127.0.0.1", 1, TransportPreference::Http, now, &mut rng);
     runtime.set_paused(false, now, registry);
     for _ in 0..8 {
         runtime.note_handshake_failure(now);
     }
     runtime.set_paused(true, now, registry);
-    let later = Now { mono: now.mono + 5.0, unix: now.unix + 5.0 };
+    let later = Now { mono: now.mono + 5.0, unix: now.unix + 5.0, suspend: now.suspend};
     runtime.set_paused(false, later, registry);
     let deadline = runtime.next_deadline(later, &EngineConfig::default()).expect("the session wants to connect");
     assert!(deadline - later.mono <= 1.0, "the unpaused session waits {:.2} s", deadline - later.mono);

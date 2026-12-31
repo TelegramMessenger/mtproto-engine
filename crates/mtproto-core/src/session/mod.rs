@@ -126,6 +126,17 @@ pub const HTTP_ACK_DELAY: f64 = 0.02;
 pub struct Now {
     pub mono: f64,
     pub unix: f64,
+    pub suspend: f64,
+}
+
+impl Now {
+    pub const fn new(mono: f64, unix: f64) -> Self {
+        Self { mono, unix, suspend: 0.0 }
+    }
+
+    pub const fn boot_time(self) -> f64 {
+        self.mono + self.suspend
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -623,8 +634,8 @@ impl Session {
             auth_key,
             session_id: rng.next_u64() as i64,
             salts: SaltState::from_salts(salts, server_time),
-            server_offset: server_time - now.mono,
-            wall_offset: now.unix - now.mono,
+            server_offset: server_time - now.boot_time(),
+            wall_offset: now.unix - now.boot_time(),
             time_difference,
             time_synchronized: false,
             last_msg_id: 0,
@@ -1364,11 +1375,11 @@ impl Session {
     }
 
     fn server_time(&self, now: Now) -> f64 {
-        now.mono + self.server_offset
+        now.boot_time() + self.server_offset
     }
 
     fn sync_wall_clock(&mut self, now: Now) {
-        let wall_offset = now.unix - now.mono;
+        let wall_offset = now.unix - now.boot_time();
         if (wall_offset - self.wall_offset).abs() > CLOCK_JUMP_THRESHOLD {
             self.wall_offset = wall_offset;
             let difference = self.server_time(now) - now.unix;
@@ -2215,7 +2226,7 @@ impl Session {
 
     fn observe_server_time(&mut self, msg_id: i64, now: Now) {
         let seconds = (msg_id >> 32) as f64;
-        let offset = seconds - now.mono;
+        let offset = seconds - now.boot_time();
         if !self.time_synchronized || self.server_offset + 1e-4 < offset {
             self.time_synchronized = true;
             self.server_offset = offset;
@@ -2228,7 +2239,7 @@ impl Session {
     fn reset_server_time(&mut self, msg_id: i64, now: Now) {
         let seconds = (msg_id >> 32) as f64;
         self.time_synchronized = false;
-        self.server_offset = seconds - now.mono;
+        self.server_offset = seconds - now.boot_time();
         self.time_difference = seconds - now.unix;
         self.events.push_back(SessionEvent::TimeDifferenceUpdated { difference: self.time_difference, forced: true });
     }

@@ -47,7 +47,7 @@ fn completions(events: &[RpcEvent]) -> Vec<(RequestId, Vec<u8>)> {
 
 #[test]
 fn a_cdn_cannot_answer_a_query_the_master_session_sent() {
-    let now = Now { mono: 10.0, unix: START };
+    let now = Now::new(10.0, START);
     let mut master_rng = XorShiftRandom::new(50);
     let mut cdn_rng = XorShiftRandom::new(51);
     let mut master = client(SessionRole::Main, key(1), &mut master_rng, now);

@@ -1359,7 +1359,7 @@ impl<'a> Runner<'a> {
 
     fn now(&self) -> Now {
         let real = crate::clock::now();
-        Now { mono: real.mono + self.skip, unix: real.unix + self.skip }
+        Now { mono: real.mono + self.skip, unix: real.unix + self.skip, suspend: real.suspend}
     }
 
     fn addresses(&self, kind: AddrKind) -> Vec<DcAddress> {
@@ -2723,7 +2723,7 @@ fn simulate(
     let config = EngineConfig::default();
     let mut elapsed = 0.0;
     while elapsed < seconds {
-        let now = Now { mono: start.mono + elapsed, unix: start.unix + elapsed };
+        let now = Now { mono: start.mono + elapsed, unix: start.unix + elapsed, suspend: start.suspend};
         poll.poll(&mut events, Some(Duration::from_millis(1))).unwrap();
         for event in events.iter() {
             let readable = event.is_readable() || event.is_read_closed() || event.is_error();
@@ -2755,7 +2755,7 @@ fn reaches_second_after_outage(transport: TransportPreference) -> bool {
     let dead = dead_port();
     let later = dead_port();
     let mut poll = mio::Poll::new().unwrap();
-    let start = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+    let start = Now::new(1000.0, 1_727_000_000.0);
     let mut rng = OsRandom::new();
     let setup = keyed_setup(vec![DcAddress { host: "dc.example".into(), port: 443, secret: None }], transport, start);
     let mut runtime = SessionRuntime::new(SessionHandle(1), setup, Token(16), start, &mut rng);
@@ -2765,7 +2765,7 @@ fn reaches_second_after_outage(transport: TransportPreference) -> bool {
     let cursor = runtime.dns_failed.values().cloned().collect::<Vec<_>>();
     let listener = TcpListener::bind(local(later)).unwrap();
     listener.set_nonblocking(true).unwrap();
-    let resumed = Now { mono: start.mono + 60.0, unix: start.unix + 60.0 };
+    let resumed = Now { mono: start.mono + 60.0, unix: start.unix + 60.0, suspend: start.suspend};
     let mut reached = false;
     simulate(&mut runtime, &mut poll, &mut resolver, resumed, 120.0, 0.05, |_, _| {
         reached = listener.accept().is_ok();
@@ -2798,7 +2798,7 @@ fn reaches_second_after_synchronous_failure(transport: TransportPreference) -> O
     let live = TcpListener::bind("127.0.0.1:0").unwrap();
     live.set_nonblocking(true).unwrap();
     let mut poll = mio::Poll::new().unwrap();
-    let start = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+    let start = Now::new(1000.0, 1_727_000_000.0);
     let mut rng = OsRandom::new();
     let setup = keyed_setup(vec![DcAddress { host: "dc.example".into(), port: 443, secret: None }], transport, start);
     let mut runtime = SessionRuntime::new(SessionHandle(1), setup, Token(16), start, &mut rng);
@@ -2831,7 +2831,7 @@ fn offline_without_http_route(proxy: bool) -> usize {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let mut poll = mio::Poll::new().unwrap();
-    let start = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+    let start = Now::new(1000.0, 1_727_000_000.0);
     let mut rng = OsRandom::new();
     let secret = (!proxy).then(|| vec![0xdd; 17]);
     let mut setup =
@@ -2980,7 +2980,7 @@ fn idle_worker_handshake_turns(transport: TransportPreference, idle: Option<f64>
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = silent.local_addr().unwrap().port();
     let mut poll = mio::Poll::new().unwrap();
-    let start = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+    let start = Now::new(1000.0, 1_727_000_000.0);
     let mut rng = OsRandom::new();
     let mut setup = SessionSetup::new(
         2,
@@ -2998,7 +2998,7 @@ fn idle_worker_handshake_turns(transport: TransportPreference, idle: Option<f64>
     }
     let mut runtime = SessionRuntime::new(SessionHandle(1), setup, Token(16), start, &mut rng);
     runtime.set_network_available(false, start, poll.registry());
-    let online = Now { mono: start.mono + 10.0, unix: start.unix + 10.0 };
+    let online = Now { mono: start.mono + 10.0, unix: start.unix + 10.0, suspend: start.suspend};
     runtime.set_network_available(true, online, poll.registry());
     let config = EngineConfig::default();
     let (mut immediate, mut turns) = (0, 0);
@@ -3129,7 +3129,7 @@ fn a_slow_lookup_does_not_wake_http_four_times_a_second() {
     let mut counts = Vec::new();
     for transport in [TransportPreference::Tcp, TransportPreference::Http] {
         let mut poll = mio::Poll::new().unwrap();
-        let start = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+        let start = Now::new(1000.0, 1_727_000_000.0);
         let mut rng = OsRandom::new();
         let setup =
             keyed_setup(vec![DcAddress { host: "dc.example".into(), port: 443, secret: None }], transport, start);
@@ -3728,7 +3728,7 @@ fn enable_pfs_during_answered_destroy_runs_the_call_in_flight_once() {
 /// awaits it.
 #[test]
 fn await_lead_before_the_key_applies_at_install() {
-    let start = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+    let start = Now::new(1000.0, 1_727_000_000.0);
     let mut rng = OsRandom::new();
     let setup = SessionSetup::new(2, SessionRole::Main, vec![DcAddress { host: "127.0.0.1".into(), port: 1, secret: None }]);
     let mut runtime = SessionRuntime::new(SessionHandle(1), setup, Token(16), start, &mut rng);
@@ -3742,7 +3742,7 @@ fn await_lead_before_the_key_applies_at_install() {
 /// does not.
 #[test]
 fn a_new_session_core_awaits_only_while_the_gate_is_closed() {
-    let start = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+    let start = Now::new(1000.0, 1_727_000_000.0);
     let mut rng = OsRandom::new();
     let setup = keyed_setup(vec![DcAddress { host: "127.0.0.1".into(), port: 1, secret: None }], TransportPreference::Tcp, start);
     let mut runtime = SessionRuntime::new(SessionHandle(1), setup, Token(16), start, &mut rng);
@@ -3767,7 +3767,7 @@ fn a_new_session_core_awaits_only_while_the_gate_is_closed() {
 /// be marked before the gate checks LEAD_WAIT, or it opens "no lead" and the lead goes with everything queued.
 #[test]
 fn a_core_made_on_a_live_connection_after_lead_wait_keeps_the_queued_lead() {
-    let start = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+    let start = Now::new(1000.0, 1_727_000_000.0);
     let mut rng = OsRandom::new();
     let setup = SessionSetup::new(2, SessionRole::Main, vec![DcAddress { host: "127.0.0.1".into(), port: 1, secret: None }]);
     let mut runtime = SessionRuntime::new(SessionHandle(1), setup, Token(16), start, &mut rng);
@@ -3776,7 +3776,7 @@ fn a_core_made_on_a_live_connection_after_lead_wait_keeps_the_queued_lead() {
     let mut lead = plain_request(5);
     lead.flags.lead = true;
     runtime.send(lead, start);
-    let later = Now { mono: start.mono + 30.0, unix: start.unix + 30.0 };
+    let later = Now { mono: start.mono + 30.0, unix: start.unix + 30.0, suspend: start.suspend};
     let key = material(&AuthKey::new([7u8; 256]), later);
     runtime.create_rpc(key.key, &key.salts, None, true, later, &mut rng);
     let rpc = runtime.rpc.as_mut().expect("a core");
@@ -3788,8 +3788,8 @@ fn a_core_made_on_a_live_connection_after_lead_wait_keeps_the_queued_lead() {
 #[test]
 fn a_new_session_core_counts_lead_timeout_from_the_first_send() {
     use mtproto_core::session::{LEAD_TIMEOUT, QueryId};
-    let start = Now { mono: 1000.0, unix: 1_727_000_000.0 };
-    let at = |seconds: f64| Now { mono: start.mono + seconds, unix: start.unix + seconds };
+    let start = Now::new(1000.0, 1_727_000_000.0);
+    let at = |seconds: f64| Now { mono: start.mono + seconds, unix: start.unix + seconds, suspend: start.suspend};
     let mut rng = OsRandom::new();
     let setup =
         keyed_setup(vec![DcAddress { host: "127.0.0.1".into(), port: 1, secret: None }], TransportPreference::Tcp, start);
